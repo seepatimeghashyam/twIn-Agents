@@ -191,5 +191,79 @@ def test_run_turn_stops_after_one_retry(server, monkeypatch):
 
     reply, _ = server.run_turn("new question")
 
-    assert reply == "Same answer."
+    # Never hand the same paragraph back a second time; say it stalled instead.
+    assert "keep landing on the same answer" in reply
     assert len(stream.calls) == 2
+    # The retry must not carry the reply the model would otherwise copy.
+    retry = stream.calls[1]["messages"]
+    assert all("Same answer." not in (m.get("content") or "") for m in retry)
+
+
+def test_without_last_assistant_removes_only_the_newest_reply():
+    msgs = [
+        {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "b"},
+        {"role": "assistant", "content": "new answer"},
+        {"role": "tool", "tool_name": "x", "content": "data"},
+    ]
+
+    out = ui.F.without_last_assistant(msgs)
+
+    assert [m["content"] for m in out] == ["a", "old answer", "b", "data"]
+    assert msgs[-2]["content"] == "new answer"      # the saved chat is untouched
+
+
+@pytest.mark.parametrize("text", ["say that again", "repeat it", "what did you just say"])
+def test_asked_to_repeat_is_respected(text):
+    assert ui.F.asked_to_repeat(text)
+
+
+def test_asked_to_repeat_ignores_a_normal_request():
+    assert not ui.F.asked_to_repeat("show me the files in Downloads")
+
+
+def test_open_chat_forgets_the_previous_web_topic(server):
+    server.F._LAST_WEB.update(query="gta 6", at=1.0)
+    server.F._WEB_CACHE.update(key="gta 6", text="cached", at=1.0)
+
+    server.open_chat(None)
+
+    assert server.F._LAST_WEB["query"] == ""
+    assert server.F._WEB_CACHE["key"] is None
+
+
+def test_seed_web_topic_restores_the_query_from_a_saved_chat(server):
+    chat = [
+        {"role": "user", "content": "news?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "web_search",
+                          "arguments": {"query": "gta 6 and nvidia news"}}}]},
+        {"role": "tool", "tool_name": "web_search", "content": "[live web results]"},
+    ]
+
+    assert server.F.seed_web_topic(chat) == "gta 6 and nvidia news"
+    assert server.F._LAST_WEB["query"] == "gta 6 and nvidia news"
+
+
+def test_seed_web_topic_reads_json_string_arguments(server):
+    chat = [{"role": "assistant", "content": "", "tool_calls": [
+        {"function": {"name": "web_search",
+                      "arguments": '{"query": "python 3.15 release"}'}}]}]
+
+    assert server.F.seed_web_topic(chat) == "python 3.15 release"
+
+
+def test_run_turn_nudges_a_missing_web_search(server, monkeypatch):
+    server.open_chat(None)
+    server.STATE["messages"] = []
+    stream = _scripted("GTA 6 is out next year.", "It is still coming.")
+    monkeypatch.setattr(server.F, "chat_stream", stream)
+    monkeypatch.setattr(server.F, "needs_web", lambda *_a, **_k: True)
+    monkeypatch.setattr(server.F, "auto_web_context", lambda *_a, **_k: "")
+
+    server.run_turn("latest gta 6 news")
+
+    assert len(stream.calls) == 2
+    ctx = stream.calls[1]["messages"][-1]["content"]
+    assert "Call web_search" in ctx

@@ -93,7 +93,8 @@ class TestTheTurnIsRetried:
 
         reply, _ = server.run_turn("summarise every file in this folder")
 
-        assert "number systems" in reply
+        assert reply == server.F.NO_READ_REPLY
+        assert "number systems" not in reply
         nudged = stream.calls[2]["messages"][-1]["content"]
         assert "[PROGRESS]" in nudged
         assert "read_file" in nudged
@@ -134,7 +135,8 @@ class TestTheTurnIsRetried:
 
         reply, _ = server.run_turn("summarise every file in this folder")
 
-        assert reply == INVENTED[0]
+        assert reply == server.F.NO_READ_REPLY
+        assert "number systems" not in reply
         assert len(stream.calls) == 3
 
 

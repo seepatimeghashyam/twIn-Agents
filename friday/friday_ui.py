@@ -319,6 +319,59 @@ def trace_line(result, limit=200):
     return " ".join(text.split())[:limit]
 
 
+def _looks_cut_off(text):
+    """True when the reply stops mid-thought rather than on a finished sentence."""
+    tail = (text or "").rstrip()
+    if not tail:
+        return False
+    return tail[-1] not in ".!?…\"'”’)]}`"
+
+
+def _extend_answer(text, msgs, summary, emit, on_status, is_cancelled, rounds=2):
+    """Continue an answer that hit the token ceiling instead of cutting it mid-sentence.
+
+    Ollama stops a reply dead at num_predict. Rather than tell the user to ask again,
+    re-ask from the partial answer with an explicit "continue, do not repeat"
+    instruction. Bounded: at most `rounds` extra calls, each itself capped.
+    """
+    for _ in range(rounds):
+        cont = msgs + [{"role": "user", "content": (
+            "Your previous answer was cut off at the reply limit. Continue from exactly "
+            "where it stopped. Do not repeat anything you already wrote, do not restart, "
+            "and do not add a preamble.")}]
+        sys_text = F.system_prompt()
+        ctx = F.context_message(cont, F.state.get("study"), summary)
+        call = F.fit_for_call(cont, sys_text, ctx["content"])
+        if emit:
+            emit("\n\n")
+        piece, generated = [], 0
+        for chunk in F.chat_stream(
+                think=False,
+                model=F.state["model"],
+                messages=[{"role": "system", "content": sys_text}] + call + [ctx],
+                keep_alive=ACTIVE_KEEP_ALIVE,
+                options={"num_ctx": F.state["ctx"], "temperature": F.TEMPERATURE,
+                         "num_predict": F.MAX_REPLY_TOKENS}):
+            if is_cancelled and is_cancelled():
+                break
+            if chunk.message.content:
+                piece.append(chunk.message.content)
+                if emit:
+                    emit(chunk.message.content)
+            if getattr(chunk, "eval_count", None):
+                generated = chunk.eval_count
+        part = "".join(piece).strip()
+        if not part:
+            break
+        text = text.rstrip() + "\n\n" + part
+        msgs[-1]["content"] = text
+        if generated < F.MAX_REPLY_TOKENS:
+            break
+        if on_status:
+            on_status("reply was long - still writing...")
+    return text
+
+
 def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="",
              is_cancelled=None):
     """One full agent turn, reusing FRIDAY's tools + prompt. Returns (reply, trace).
@@ -333,7 +386,13 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
     F.state["tainted"] = False
     tools_on = bool(F.state.get("tools", True))
     image = (image or "").strip()
-    if not image and tools_on:
+    image_dropped = ""
+    if image and not F.can_see_images():
+        # Sending a picture to a text-only model fails the whole turn; say it instead.
+        image_dropped = (f"[IMAGE] {image_label or image} was attached, but this model cannot "
+                         f"read images. Say so plainly, and ask for a description or its text.")
+        image = ""
+    if not image and tools_on and F.can_see_images():
         image, image_label, err = F.auto_image_for(
             user_text, lambda: on_status and on_status("looking at your screen..."))
         if err:
@@ -342,8 +401,8 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
             image = ""
     if tools_on and on_status and F.AUTO_WEB and F.needs_web(user_text):
         on_status("searching the web...")
-    if tools_on:
-        F.auto_web_context(user_text)
+    web_ctx = F.auto_web_context(user_text) if tools_on else ""
+    file_ctx = F.auto_file_context(user_text, on_status) if tools_on else ""
     msgs, summary = F.compact_with(list(STATE["messages"]), STATE.get("summary", ""))
     prior_answer = F.last_assistant_text(msgs)
     entry = {"role": "user", "content": user_text}
@@ -353,14 +412,16 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
         F.state["tainted"] = True
     msgs.append(entry)
     trace, final_text, seen = [], "", {}
+    final_truncated = False
     turn_chars = 0
     streamed = [False]
-    nudges = []
+    nudges = [image_dropped] if image_dropped else []
     if F.is_continuation(user_text) and F.promises_action(prior_answer):
         nudges.append("[PROGRESS] The user approved the action you promised last turn. "
                       "Call the tool now instead of describing the plan again.")
-    nudged_repeat = nudged_plan = nudged_read = 0
-    read_happened = False
+    nudged_repeat = nudged_plan = nudged_read = nudged_web = 0
+    drop_repeat = [False]       # one retry only: withhold the reply it would copy
+    read_happened = bool(file_ctx)
 
     def push(chunk):
         if on_delta and chunk:
@@ -370,8 +431,6 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
     for round_no in range(F.MAX_TOOL_ROUNDS):
         if round_no and streamed[0]:
             on_delta("\n\n")
-        parts, native = [], []
-        printer = F.LivePrinter(emit=push) if on_delta else None
         sys_text = F.system_prompt()
         ctx = F.context_message(msgs, F.state.get("study"), summary)
         if not tools_on:
@@ -382,33 +441,50 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
                    "off - never pretend you ran it."}
         if nudges:
             ctx = {"role": "system", "content": ctx["content"] + "\n\n" + "\n".join(nudges)}
-        call_msgs = F.fit_for_call(msgs, sys_text, ctx["content"])
-        for chunk in F.chat_stream(
-            model=F.state["model"],
-            messages=([{"role": "system", "content": sys_text}]
-                      + call_msgs + [ctx]),
-            tools=F.TOOLS if tools_on else None,
-            keep_alive=ACTIVE_KEEP_ALIVE,
-            options={"num_ctx": F.state["ctx"], "temperature": F.TEMPERATURE,
-                     "num_predict": F.MAX_REPLY_TOKENS},
-        ):
-            if is_cancelled and is_cancelled():
-                # The person pressed Stop: keep no part of this turn.
-                return "", trace
-            m = chunk.message
-            STATE["model_loaded"] = True
-            if m.content:
-                parts.append(m.content)
-                if printer:
-                    printer.feed(m.content)
-            native.extend(m.tool_calls or [])
-            if getattr(chunk, "prompt_eval_count", None):
-                F.state["prompt_tokens"] = chunk.prompt_eval_count
-                F.state["usage_estimated"] = False
-            if getattr(chunk, "eval_count", None):
-                F.state["eval_tokens"] = chunk.eval_count
-        if printer:
-            printer.finish()
+        call_source = F.without_last_assistant(msgs) if drop_repeat[0] else msgs
+        drop_repeat[0] = False
+        call_msgs = F.fit_for_call(call_source, sys_text, ctx["content"])
+        full_call = ([{"role": "system", "content": sys_text}] + call_msgs + [ctx])
+        truncated = False
+        for attempt in range(2):
+            parts, native = [], []
+            printer = F.LivePrinter(emit=push) if on_delta else None
+            generated = 0
+            for chunk in F.chat_stream(
+                think=False if attempt else None,
+                model=F.state["model"],
+                messages=full_call,
+                tools=F.TOOLS if tools_on else None,
+                keep_alive=ACTIVE_KEEP_ALIVE,
+                options={"num_ctx": F.state["ctx"], "temperature": F.TEMPERATURE,
+                         "num_predict": F.MAX_REPLY_TOKENS},
+            ):
+                if is_cancelled and is_cancelled():
+                    # The person pressed Stop: keep no part of this turn.
+                    return "", trace
+                m = chunk.message
+                STATE["model_loaded"] = True
+                if m.content:
+                    parts.append(m.content)
+                    if printer:
+                        printer.feed(m.content)
+                native.extend(m.tool_calls or [])
+                if getattr(chunk, "prompt_eval_count", None):
+                    F.state["prompt_tokens"] = chunk.prompt_eval_count
+                    F.state["usage_estimated"] = False
+                if getattr(chunk, "eval_count", None):
+                    F.state["eval_tokens"] = chunk.eval_count
+                    generated = chunk.eval_count
+            if printer:
+                printer.finish()
+            truncated = generated >= F.MAX_REPLY_TOKENS
+            # A thinking model can spend the whole budget reasoning and answer nothing.
+            if "".join(parts).strip() or native or attempt:
+                break
+            if not (F.state["think"] and F.state["think_ok"]):
+                break
+            if on_status:
+                on_status("thinking filled the reply - answering directly...")
         text = "".join(parts).strip()
         # Some models leak the tool result back into the visible text.
         text = re.sub(r"<tool_response>.*?(?:</tool_response>|$)", "", text, flags=re.DOTALL).strip()
@@ -427,20 +503,38 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
                               "returns. If a file truly cannot be read, say so instead of "
                               "guessing what it holds.")
                 continue
+            if (tools_on and F.needs_web(user_text) and not web_ctx
+                    and nudged_web < 1):
+                nudged_web += 1
+                nudges.append(F.WEB_NUDGE)
+                continue
             if tools_on and F.is_plan_only(text) and nudged_plan < 1:
                 nudged_plan += 1
-                nudges.append("[PROGRESS] You described an action but did not call a tool. "
+                nudges.append(F.FILES_NUDGE if file_ctx else
+                              "[PROGRESS] You described an action but did not call a tool. "
                               "Do it now, or answer with what you already have. Do not repeat the plan.")
                 continue
-            if F.similar_reply(text, prior_answer) and nudged_repeat < 1:
+            if (F.similar_reply(text, prior_answer) and not F.asked_to_repeat(user_text)
+                    and nudged_repeat < 1):
                 nudged_repeat += 1
+                drop_repeat[0] = True
                 nudges.append(F.REPEAT_NUDGE)
                 continue
+            if F.similar_reply(text, prior_answer) and not F.asked_to_repeat(user_text):
+                # Second identical draft: say so instead of pasting the paragraph again.
+                text = ("I keep landing on the same answer, so I'll stop rather than repeat "
+                        "it. Ask me something narrower, or tell me what to change.")
+                if on_status:
+                    on_status("stopped a repeated answer")
+            if tools_on and F.asked_for_contents(user_text) and not read_happened:
+                # Nothing above opened a file: refuse rather than publish a summary
+                # guessed from a filename. This is the failure we are fixing.
+                text = F.NO_READ_REPLY
         entry = {"role": "assistant", "content": "" if calls else text}
         if calls:
             entry["tool_calls"] = [{"function": {"name": n, "arguments": a}} for n, a in calls]
         msgs.append(entry)
-        final_text = text
+        final_text, final_truncated = text, truncated
         if not calls:
             break
         for name, args in calls:
@@ -458,11 +552,22 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
             msgs.append({"role": "tool", "tool_name": name, "content": str(result)})
     if is_cancelled and is_cancelled():
         return "", trace
+    # A plain answer that hit the ceiling would reach the user mid-sentence.
+    if final_truncated and final_text and _looks_cut_off(final_text):
+        final_text = _extend_answer(final_text, msgs, summary, push if on_delta else None,
+                                    on_status, is_cancelled)
+        if is_cancelled and is_cancelled():
+            return "", trace
+        msgs[-1]["content"] = final_text
     STATE["messages"] = msgs
     STATE["summary"] = summary
     F.state["summary"] = summary
     persist_chat()
-    return final_text or "(I hit my tool limit without a final answer.)", trace
+    if final_text:
+        return final_text, trace
+    if trace:
+        return "(I hit my tool limit without a final answer.)", trace
+    return "(The model returned no answer. Try again, or switch thinking off and resend.)", trace
 
 
 def open_chat(cid=None):
@@ -470,6 +575,10 @@ def open_chat(cid=None):
     chat = F.load_chat(cid) if cid else None
     if not chat:
         chat = F.new_chat()
+    F.forget_web_topic()
+    F.forget_file_topic()
+    F.seed_web_topic(chat.get("messages"))
+    F.seed_file_dir(chat.get("messages"))
     STATE["chat_id"] = chat["id"]
     STATE["messages"] = list(chat.get("messages") or [])
     STATE["summary"] = chat.get("summary") or ""
@@ -549,10 +658,16 @@ class DeltaSink:
             self.alive = False
 
 
+def _can_think():
+    """True unless the model positively reports it has no thinking mode."""
+    caps = F.model_capabilities()
+    return (not caps) or ("thinking" in caps)
+
+
 def context_usage():
     """How full the context window is, in the shape both the UI and the page want."""
     used = int(F.state.get("prompt_tokens") or 0)
-    ctx = int(F.state.get("ctx") or 0)
+    ctx = int(F.effective_ctx() or 0)
     percent = round(min(100.0, used * 100.0 / ctx), 1) if ctx else 0.0
     return {"prompt_tokens": used, "ctx": ctx, "percent": percent,
             "eval_tokens": int(F.state.get("eval_tokens") or 0),
@@ -568,6 +683,9 @@ def state_payload():
         "stt": stt.info() if stt else {"available": False},
         "model_loaded": bool(STATE.get("model_loaded")),
         "tools": bool(F.state.get("tools", True)),
+        "think": bool(F.state.get("think", False)),
+        "can_think": _can_think(),
+        "can_see": F.can_see_images(),
         "chat": {"id": chat["id"], "title": chat.get("title") or "New chat"},
         "study": F.state.get("study"),
         "usage": context_usage(),
@@ -813,6 +931,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with _lock:
                 F.state["model"] = name
+                # A new model gets a clean thinking probe.
+                F.state["think_ok"] = True
             self._send(200, json.dumps({"ok": True, "model": name}))
         elif route == "/api/stop":
             # The turn is still inside _lock, so mark the running turn instead
@@ -822,8 +942,15 @@ class Handler(BaseHTTPRequestHandler):
         elif route == "/api/settings":
             if "tools" in data:
                 F.state["tools"] = bool(data.get("tools"))
+            if "think" in data:
+                on = bool(data.get("think"))
+                F.state["think"] = on
+                if on:
+                    # Turning it on is a fresh probe: the last model may have refused it.
+                    F.state["think_ok"] = True
             self._send(200, json.dumps({"ok": True,
-                                        "tools": bool(F.state.get("tools", True))}))
+                                        "tools": bool(F.state.get("tools", True)),
+                                        "think": bool(F.state.get("think", False))}))
         elif route == "/api/reset":
             with _lock:
                 chat = reset()

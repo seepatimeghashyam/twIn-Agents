@@ -1,6 +1,7 @@
 """Web retrieval: Bing parsing, result formatting, and automatic search."""
 
 import base64
+import time
 
 import pytest
 
@@ -85,6 +86,7 @@ def test_needs_web(text, expected):
     "what is a good score in bowling",
     "the score was 3 to 2",
     "summarize the news article I pasted",
+    "read the news article I pasted",
     "list the years in this file",
     "what is 2 + 2",
     "how many countries are in the EU",
@@ -312,6 +314,93 @@ def test_auto_web_is_off_on_request(friday, monkeypatch):
     monkeypatch.setattr(friday, "web_search", lambda q: (_ for _ in ()).throw(AssertionError("no search")))
 
     assert friday.auto_web_context("latest Python release") == ""
+
+
+@pytest.mark.parametrize("text", [
+    "i think you need to look into internet on this one",
+    "man look for latest gta 6 and nvidia news",
+    "any news about the RTX 5090",
+    "check the news",
+])
+def test_needs_web_accepts_casual_lookup_requests(text):
+    import FRIDAY as F
+
+    assert F.needs_web(text) is True
+
+
+@pytest.mark.parametrize("text", [
+    "explain how the internet works",
+    "write a web server in Python",
+    "check the config file",
+])
+def test_needs_web_does_not_mistake_a_topic_for_a_lookup(text):
+    import FRIDAY as F
+
+    assert F.needs_web(text) is False
+
+
+def test_web_query_drops_conversational_filler():
+    import FRIDAY as F
+
+    assert F._web_query("man look for latest gta 6 and nvidia news") == (
+        "latest gta 6 and nvidia news")
+    assert F._web_query("i think you need to look into internet on this one") == (
+        "internet on this one")
+
+
+def test_auto_web_searches_the_new_detail_of_a_follow_up(friday, monkeypatch):
+    calls = []
+
+    def fake_search(query):
+        calls.append(query)
+        return "1. Result\nhttps://source.example"
+
+    monkeypatch.setattr(friday, "AUTO_WEB", True)
+    monkeypatch.setattr(friday, "web_search", fake_search)
+    monkeypatch.setattr(friday, "_WEB_CACHE", {"key": None, "text": "", "at": 0.0})
+    monkeypatch.setattr(friday, "_LAST_WEB", {"query": "latest trending news",
+                                              "at": time.time()})
+
+    out = friday.auto_web_context("what about gta 6 and nvidia CEO")
+
+    assert calls == ["gta 6 and nvidia CEO latest news"]
+    assert out.startswith("[WEB NOW")
+
+
+def test_auto_web_reuses_the_last_topic_when_the_follow_up_has_none(friday, monkeypatch):
+    calls = []
+
+    def fake_search(query):
+        calls.append(query)
+        return "1. Result\nhttps://source.example"
+
+    monkeypatch.setattr(friday, "AUTO_WEB", True)
+    monkeypatch.setattr(friday, "web_search", fake_search)
+    monkeypatch.setattr(friday, "_WEB_CACHE", {"key": None, "text": "", "at": 0.0})
+    monkeypatch.setattr(friday, "_LAST_WEB", {"query": "gta 6 and nvidia news",
+                                              "at": time.time()})
+
+    friday.auto_web_context("i think you need to look into internet on this one")
+
+    assert calls == ["gta 6 and nvidia news"]
+
+
+def test_auto_web_ignores_a_follow_up_without_a_recent_topic(friday, monkeypatch):
+    monkeypatch.setattr(friday, "AUTO_WEB", True)
+    monkeypatch.setattr(friday, "_LAST_WEB", {"query": "", "at": 0.0})
+    monkeypatch.setattr(friday, "web_search",
+                        lambda q: (_ for _ in ()).throw(AssertionError("no search")))
+
+    assert friday.auto_web_context("what about gta 6") == ""
+
+
+def test_auto_web_does_not_search_a_topic_that_merely_mentions_the_web(friday, monkeypatch):
+    monkeypatch.setattr(friday, "AUTO_WEB", True)
+    monkeypatch.setattr(friday, "_LAST_WEB", {"query": "gta 6", "at": time.time()})
+    monkeypatch.setattr(friday, "web_search",
+                        lambda q: (_ for _ in ()).throw(AssertionError("no search")))
+
+    assert friday.auto_web_context("explain how the internet works") == ""
 
 
 @pytest.mark.parametrize("url", [

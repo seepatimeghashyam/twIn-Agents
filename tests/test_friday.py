@@ -47,6 +47,16 @@ def test_system_prompt_uses_the_configured_user_note(monkeypatch):
     assert "CSE student at RVCE" in F.system_prompt()
 
 
+def test_system_prompt_forbids_inventing_shared_history(monkeypatch):
+    """Two [RECALL] items are not 'years of late-night debugging together'."""
+    monkeypatch.setattr(F, "read_persona", lambda: "")
+
+    prompt = F.system_prompt().lower()
+
+    assert "no shared history to claim" in prompt
+    assert "do not invent past" in prompt
+
+
 def test_clock_cwd_and_summary_live_in_the_volatile_message(monkeypatch):
     monkeypatch.setattr(F, "body_status", lambda: "CPU 1%")
     monkeypatch.setattr(F, "memory_context", lambda q="": "")

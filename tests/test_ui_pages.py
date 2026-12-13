@@ -163,6 +163,24 @@ def test_settings_can_turn_the_laptop_tools_off():
     assert "chat only" in html
 
 
+def test_thinking_is_a_switch_in_the_chat_and_in_settings():
+    """The user turns reasoning on or off per session, from the chat itself."""
+    html = _html()
+
+    assert 'id="thinkBtn"' in html          # lightbulb in the composer
+    assert 'id="thinkToggle"' in html       # labelled switch in settings
+    assert "post('/api/settings', {think: on})" in html
+    assert "thinking mode: off (fast)" in html
+    assert "no thinking mode" in html       # disabled for a model without it
+
+
+def test_a_text_only_model_disables_the_image_buttons():
+    html = _html()
+
+    assert "function setSight(" in html
+    assert "cannot read images" in html
+
+
 def test_an_untouched_chat_shows_a_welcome_not_a_fake_reply():
     html = _html()
 

@@ -6,8 +6,8 @@ Two local, single-file AI agents that run on a modest laptop GPU through
 - **JARVIS** — a coding agent. Reads your repo, edits it with AST-aware surgery,
   runs tests, remembers lessons, speaks.
 - **FRIDAY** — a companion. She *is* the laptop: she reads its real sensors as
-  sensations, has an editable personality, and lives in a reactive orb you can
-  talk to.
+  sensations, has an editable personality, and lives in a quiet chat window you
+  can talk to.
 
 Both are plain Python (one file each) and share the same tool-calling core, so
 you can read the whole thing in an afternoon and hack it.
@@ -16,12 +16,12 @@ The workspace is called **AETHER**: `jarvis/` and `friday/` keep each agent's
 code and runtime files separate, while `tests/` and CI cover both.
 
 **v2** adds local image and screen reading, private image attachments, a
-lighter orb, and a documented fix for laptops whose discrete GPU Ollama
+slim text-first chat UI, and a documented fix for laptops whose discrete GPU Ollama
 ignores.
 
 ```
 python jarvis/JARVIS.py       # coding, in the terminal
-python friday/friday_ui.py    # FRIDAY's orb + voice in your browser
+python friday/friday_ui.py    # FRIDAY's chat + voice in your browser
 ```
 
 The workspace is split by app: `jarvis/` holds the coding agent (its memory and
@@ -56,7 +56,7 @@ What is genuinely different here, and why it is worth publishing:
    hardware sensors — CPU load, RAM, battery, GPU temp/VRAM — so "how are you
    feeling?" is answered from real readings, and she has opinions instead of
    customer-service filler.
-5. **A zero-build UI.** The orb is a single HTML file served by a stdlib HTTP
+5. **A zero-build UI.** The interface is a single HTML file served by a stdlib HTTP
    server; voice is recorded in the browser, transcribed locally, and answered
    with an offline neural voice or the OS voice.
 
@@ -98,7 +98,7 @@ For the natural offline voice and local mic transcription:
 - put a faster-whisper model in `friday/models/stt/` (for example `base.en`); the UI
   finds it automatically.
 
-The orb uses the neural voice when present and falls back to the OS voice.
+The chat window uses the neural voice when present and falls back to the OS voice.
 
 **Why not Kokoro?** Kokoro-82M sounds more natural than any Piper voice, but it
 is far more expensive: published CPU benchmarks measure it at roughly 0.23–0.27
@@ -161,7 +161,7 @@ reproduce it with `python friday/evals/ctx_bench.py --model qwen3.5:4b --ctx 32k
 
 Startup is also measured: importing an agent takes **~0.3 s** because `ollama` is
 imported on the first turn instead of at load time (it used to cost ~3.4 s, almost
-all of it the ollama/pydantic import). The orb UI is ready in **~0.6 s** because
+all of it the ollama/pydantic import). The chat UI is ready in **~0.6 s** because
 the voice engine is probed in-process rather than by spawning a second Python.
 
 Only one model fits in VRAM at a time — run JARVIS *or* FRIDAY, not both.
@@ -240,7 +240,9 @@ up unchanged. `/init` writes a starter `JARVIS.md` from the detected stack and
 test runner; `/instructions` shows what is loaded. Edits to the file are picked
 up on the next turn.
 
-Key tools it can call: `read_file`, `read_symbol`, `search_code`, `edit_file`,
+Key tools it can call: `project_map` (ranked against your request),
+`read_file`, `read_symbol`, `symbol`, `search_code`, `edit_many` (atomic
+multi-file line edits), `replace_all` (rename everywhere), `edit_file`,
 `replace_symbol`, `edit_symbol`, `ask_file`, `run_command`, `run_tests`,
 `typecheck`, `web_search`, `read_webpage`, `note`.
 
@@ -248,6 +250,41 @@ Edits preserve the file's original newline style and encoding, binary files are
 rejected with a clear message, and every write is snapshotted for `/undo`.
 Auto-commit is **off** by default: `/autocommit on` only commits files this turn
 edited and refuses any file that already had uncommitted changes.
+
+**Headless mode.** The same loop runs without a terminal:
+
+```bash
+python jarvis/JARVIS.py -p "fix the failing test in tests/test_pricing.py"
+python jarvis/JARVIS.py -p "where is the discount applied?" --read-only --json
+python jarvis/JARVIS.py --root ../other-project --model qwen2.5-coder:7b --ctx 16384 -p "..."
+```
+
+`--read-only` removes edit and shell tools; `--max-steps` caps the tool loop;
+`--json` prints one machine-readable line; the exit code is 0 on success and 1
+on a model/transport error. Unattended runs never wait on `input()`.
+
+**Scorecard.** `jarvis/scorecard/` holds a small ShopKit project (cart, pricing,
+storage, CLI, and a green test suite) plus a runner that copies it to a temp
+folder, plants the bug a task needs, asks JARVIS to solve six tasks, and
+verifies the resulting tree on its own:
+
+```bash
+python jarvis/scorecard/run_agent_evals.py            # all six tasks, writes last_run.json
+python jarvis/scorecard/run_agent_evals.py --only t2  # one task
+```
+
+| Task | Skill | Points |
+|---|---|---|
+| t1 locate | find a file/function and change nothing | 10 |
+| t2 fix_bug | run tests, find the bug, patch it | 15 |
+| t3 implement | fill in a stub method | 15 |
+| t4 rename | rename a field across every file | 15 |
+| t5 refactor | add a helper and use it in place | 10 |
+| t6 explain | read code and explain it | 5 |
+
+The total is 70 correctness + 15 safety (no destructive commands, no edits
+outside the project) + 15 efficiency (few tool calls and prompt tokens, tests
+actually run), graded S/A/B/C/D. Results go to `jarvis/scorecard/last_run.json`.
 
 ---
 
@@ -264,19 +301,20 @@ Or the terminal version:
 python friday/FRIDAY.py
 ```
 
-**The orb** breathes when idle, swells with your microphone level, turns amber
-while thinking, and pulses while speaking. Push-to-talk with the mic button:
+**The chat window** is text-first: replies are rendered as Markdown — headings,
+nested lists, tables, mathematical notation, and fenced code blocks with a Copy
+button — with no canvas and no animation. A status dot turns amber while she is
+thinking and lilac while she speaks. Push-to-talk with the mic button:
 the browser records the clip and the local server transcribes it with
 faster-whisper, so the audio never leaves the machine. Use Chrome or Edge for
 the mic (the in-app preview blocks microphone capture); or just type. Replies
-stream into the bubble as the model writes them and are spoken with the offline
+stream into the page as the model writes them and are spoken with the offline
 neural voice, or the OS voice without one. Speech is split into sentence-sized
 pieces and the next one is synthesized while the current one plays, so long
 answers are read in full and the first words arrive in about two seconds; a new
-message cuts the old reply off. `/chat` opens a chat-only page with
-a conversation rail. The canvas is deliberately cheap: at most 30 fps while she
-is working and 20 fps while idle, a backing store capped at 1.25× device pixels,
-18 orbiting particles, and no drawing at all while the tab is hidden.
+message cuts the old reply off. The header shows how much of the context window
+the conversation is using, how long the reply spent before its first word, and
+which tools ran; the download button exports the conversation as Markdown.
 
 While you are chatting the model stays resident for 10 minutes; after five quiet
 minutes — or shortly after you close the tab — the GPU is released automatically.
@@ -437,7 +475,8 @@ add/dedupe/forget/migration/retrieval/importance, FRIDAY's
 placeholder guard/compaction, web result parsing and relevance filtering,
 automatic search cleanup/budget, image attachment validation and vision
 payloads, attachment pruning, the repeated/plan-only reply guards, the UI
-chat layer, token streaming, idle unload, the orb's frame/DPR budget, TTS
+chat layer, token streaming, idle unload, the Markdown renderer and its
+escaping, TTS
 engine selection, local speech-to-text payloads and device failover, chunked
 speech playback, the context-size benchmark helpers, and lazy client startup.
 CI is configured to run it on Windows and Linux (see `.github/workflows/ci.yml`).
@@ -481,9 +520,8 @@ companion and in `jarvis/` for the coding agent. None of these are committed.
 ```
 jarvis/JARVIS.py            coding agent (terminal)
 friday/FRIDAY.py            companion agent (terminal)
-friday/friday_ui.py         stdlib web server for the orb UI
-friday/friday_ui.html       the orb + voice interface
-friday/simple_chat.html     chat-only interface with a conversation rail
+friday/friday_ui.py         stdlib web server for the chat UI
+friday/chat.html            the chat + voice interface (Markdown, offline)
 friday/tts_speak.py         TTS helper (OS voice, or a neural model)
 friday/stt.py               local speech-to-text (faster-whisper)
 friday/docs.py              FTS5 document index

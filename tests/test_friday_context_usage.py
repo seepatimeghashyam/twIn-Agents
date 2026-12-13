@@ -91,6 +91,15 @@ class TestStateEndpoint:
         assert payload["usage"]["prompt_tokens"] == 500
         assert payload["usage"]["percent"] == 50.0
 
+    def test_state_carries_the_thinking_and_sight_switches(self, server, monkeypatch):
+        monkeypatch.setitem(server.F.state, "think", True)
+
+        payload = json.loads(server.state_payload())
+
+        assert payload["think"] is True
+        assert payload["can_think"] is True
+        assert payload["can_see"] is True
+
 
 class TestContextBlock:
     def test_the_prompt_tells_the_model_how_full_it_is(self, server, monkeypatch):

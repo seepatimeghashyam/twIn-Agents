@@ -422,6 +422,7 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
     nudged_repeat = nudged_plan = nudged_read = nudged_web = 0
     drop_repeat = [False]       # one retry only: withhold the reply it would copy
     read_happened = bool(file_ctx)
+    history_checked = False
 
     def push(chunk):
         if on_delta and chunk:
@@ -530,6 +531,10 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
                 # Nothing above opened a file: refuse rather than publish a summary
                 # guessed from a filename. This is the failure we are fixing.
                 text = F.NO_READ_REPLY
+            if tools_on and F.history_missing(user_text) and not history_checked:
+                # No saved chat and no memory has it: a scene described from nothing
+                # is invention, so say so instead of describing it.
+                text = F.NO_HISTORY_REPLY
         entry = {"role": "assistant", "content": "" if calls else text}
         if calls:
             entry["tool_calls"] = [{"function": {"name": n, "arguments": a}} for n, a in calls]
@@ -545,8 +550,10 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
             else:
                 result = F.label_result(name, args, F.call_tool(name, args))
                 result, turn_chars = F.trim_tool_output(result, turn_chars)
-                if name in F.CONTENT_TOOLS:
+                if F.tool_reveals_contents(name, args):
                     read_happened = True
+                if name in ("search_chats", "memory_search"):
+                    history_checked = True
             first = next((ln for ln in str(result).splitlines() if ln.strip()), "")
             trace.append({"tool": name, "result": trace_line(first)})
             msgs.append({"role": "tool", "tool_name": name, "content": str(result)})
@@ -577,6 +584,7 @@ def open_chat(cid=None):
         chat = F.new_chat()
     F.forget_web_topic()
     F.forget_file_topic()
+    F.forget_chat_topic()
     F.seed_web_topic(chat.get("messages"))
     F.seed_file_dir(chat.get("messages"))
     STATE["chat_id"] = chat["id"]

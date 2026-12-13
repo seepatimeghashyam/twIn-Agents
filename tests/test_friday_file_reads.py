@@ -60,6 +60,22 @@ class TestAskedForContents:
     def test_a_question_about_a_document_concept_is_not_a_read_request(self, server):
         assert not server.F.asked_for_contents("what does the notes say about overflow?")
 
+    def test_how_to_and_coding_questions_are_not_read_requests(self, server):
+        # The reply to these is code or advice, not a summary of a local file.
+        for text in ("how do I read a file in python",
+                     "explain how to read a file",
+                     "write a script to read every file in a folder",
+                     "write python to summarize this pdf"):
+            assert not server.F.asked_for_contents(text), text
+
+    def test_a_listing_command_is_not_evidence_of_contents(self, server):
+        assert not server.F.tool_reveals_contents("list_files", {"path": "C:\\notes"})
+        assert not server.F.tool_reveals_contents("run_command", {"command": "dir C:\\notes"})
+        assert server.F.tool_reveals_contents("read_file", {"path": "C:\\notes\\a.pdf"})
+        assert server.F.tool_reveals_contents("search_docs", {"query": "stack"})
+        assert server.F.tool_reveals_contents(
+            "run_command", {"command": 'Get-Content "C:\\notes\\a.txt"'})
+
 
 def _scripted(*steps):
     """steps are (content, [(tool, args), ...]) tuples, one model call each."""
@@ -138,6 +154,23 @@ class TestTheTurnIsRetried:
         assert reply == server.F.NO_READ_REPLY
         assert "number systems" not in reply
         assert len(stream.calls) == 3
+
+    def test_a_dir_command_is_not_a_read(self, server, monkeypatch):
+        # "dir" returns names, exactly like list_files. Summing up from it is
+        # still a summary of filenames, so it must be refused too.
+        server.open_chat(None)
+        monkeypatch.setattr(server.F, "call_tool", lambda name, args: "unit1.txt\nunit2.txt")
+        stream = _scripted(
+            ("", [("run_command", {"command": "dir C:\\notes"})]),
+            (INVENTED[0], []),
+            (INVENTED[0], []),
+        )
+        monkeypatch.setattr(server.F, "chat_stream", stream)
+
+        reply, _ = server.run_turn("summarise every file in this folder")
+
+        assert reply == server.F.NO_READ_REPLY
+        assert "number systems" not in reply
 
 
 def test_the_system_prompt_forbids_describing_a_file_from_its_name():

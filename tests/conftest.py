@@ -28,7 +28,14 @@ def friday(tmp_path, monkeypatch):
     monkeypatch.setattr(F, "STUDY_DIR", data / "study")
     monkeypatch.setattr(F, "UPLOADS_DIR", data / "uploads")
     monkeypatch.setattr(F, "BACKUP_DIR", tmp_path / ".jarvis_backups")
+    monkeypatch.setattr(F, "LOG_FILE", tmp_path / "jarvis_log.txt")
     F._MEM_CACHE["items"] = None
+    # File/web topic caches are process-wide; a test must not inherit a folder
+    # or a search topic from whichever test ran before it.
+    F._LAST_DIR.update(path="", at=0.0)
+    F._FILE_CACHE.update(key=None, text="", at=0.0)
+    F._CHAT_CACHE.update(key=None, text="", found=None, at=0.0)
+    F._INDEXED_DIRS.clear()
     monkeypatch.setitem(F.state, "study", None)
     monkeypatch.setitem(F.state, "study_subject", None)
     monkeypatch.setitem(F.state, "summary", "")
@@ -38,6 +45,9 @@ def friday(tmp_path, monkeypatch):
     monkeypatch.setitem(F.state, "tainted", False)
     monkeypatch.setitem(F.state, "ui", False)
     F._WEB_CACHE.update(key=None, text="", at=0.0)
+    # These two probes talk to a live Ollama; tests must not depend on what is loaded.
+    monkeypatch.setattr(F, "loaded_context", lambda: 0)
+    monkeypatch.setattr(F, "model_capabilities", lambda: frozenset())
     return F
 
 

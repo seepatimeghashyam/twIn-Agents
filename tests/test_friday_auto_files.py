@@ -9,16 +9,6 @@ import friday_ui as ui
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def fresh_file_state(monkeypatch):
-    import FRIDAY as F
-
-    monkeypatch.setattr(F, "_FILE_CACHE", {"key": None, "text": "", "at": 0.0})
-    monkeypatch.setattr(F, "_LAST_DIR", {"path": "", "at": 0.0})
-    monkeypatch.setattr(F, "_INDEXED_DIRS", set())
-    yield
-
-
 def _write(folder, name, text):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / name
@@ -95,6 +85,59 @@ def test_read_all_at_once_after_a_listing_surveys_that_folder(friday, tmp_path):
 
     assert "Unit 4 : Structure of Computers" in out
     assert "Unit 5 : Memory System" in out
+
+
+def test_a_question_about_the_notes_retrieves_real_pages(friday, tmp_path):
+    notes = tmp_path / "notes"
+    _write(notes, "unit4.txt",
+           "A stack frame holds the return address and the local variables of a subroutine.")
+    _write(notes, "unit5.txt", "SRAM is fast; DRAM is dense and cheaper per bit.")
+    friday.remember_dir(notes)
+
+    out = friday.auto_file_context("what do my notes say about stack frames")
+
+    assert out.startswith("[FILES NOW")
+    assert "stack frame" in out.lower()
+    assert "[source:" in out
+    assert "SRAM" not in out
+
+
+def test_retrieval_query_drops_the_question_words(friday):
+    assert friday._retrieval_query(
+        "what do my notes say about stack frames") == "stack frames"
+
+
+def test_a_concept_question_without_the_material_does_not_retrieve(friday, tmp_path):
+    friday.remember_dir(_write(tmp_path, "unit 4.txt", "Unit 4").parent)
+
+    assert friday.auto_file_context("explain 2's complement") == ""
+
+
+def test_a_fresh_chat_can_still_search_the_indexed_notes(friday, tmp_path):
+    notes = tmp_path / "notes"
+    _write(notes, "unit4.txt",
+           "A stack frame holds the return address and the local variables of a subroutine.")
+    friday._ensure_index(notes)
+
+    out = friday.auto_file_context("what do my notes say about stack frames")
+
+    assert "stack frame" in out.lower()
+    assert "[source:" in out
+
+
+def test_a_file_added_mid_session_is_searchable(friday, tmp_path):
+    notes = tmp_path / "notes"
+    _write(notes, "unit4.txt", "A stack frame holds the return address of a subroutine.")
+    friday.remember_dir(notes)
+    assert "stack frame" in friday.auto_file_context(
+        "what do my notes say about stack frame").lower()
+
+    _write(notes, "unit4b.txt",
+           "Subroutine linkage keeps the return address in the link register.")
+
+    out = friday.auto_file_context("what do my notes say about subroutine linkage")
+
+    assert "link register" in out
 
 
 def test_a_casual_message_reads_nothing(friday, tmp_path):

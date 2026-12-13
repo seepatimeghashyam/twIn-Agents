@@ -339,6 +339,18 @@ def test_needs_web_does_not_mistake_a_topic_for_a_lookup(text):
     assert F.needs_web(text) is False
 
 
+@pytest.mark.parametrize("text", [
+    "what did we talk about yesterday",
+    "what did you say earlier",
+    "what is our chat about",
+    "summarise the conversation we had last time",
+])
+def test_needs_web_does_not_search_for_a_chat_recall(text):
+    import FRIDAY as F
+
+    assert F.needs_web(text) is False
+
+
 def test_web_query_drops_conversational_filler():
     import FRIDAY as F
 

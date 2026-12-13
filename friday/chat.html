@@ -408,6 +408,9 @@ try {
         <button class="toolBtn" id="screenBtn" title="look at my screen">
           <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
         </button>
+        <button class="toolBtn" id="thinkBtn" title="thinking mode: off (fast)" aria-pressed="false">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.6.5 1 1.3 1 2.1V17h5.2v-1.1c0-.8.4-1.6 1-2.1A6 6 0 0 0 12 3z"/></svg>
+        </button>
         <span class="spacer"></span>
         <button id="modelBtn" title="switch model">
           <span class="nm" id="modelName">model</span>
@@ -475,6 +478,14 @@ try {
     <p class="fine">On: she can open files and folders, read PDFs, look at your screen, run
       commands and search the web. Off: plain chat, like the Ollama app - nothing on this
       laptop gets touched, and she will say when a request would need a tool.</p>
+
+    <label class="fieldLabel">Thinking</label>
+    <div class="switchRow">
+      <input type="checkbox" id="thinkToggle">
+      <label for="thinkToggle">Let the model reason before it answers</label>
+    </div>
+    <p class="fine">On: harder questions get a careful, step-by-step answer, but every reply
+      takes longer. Off: quick answers. The same switch is the lightbulb next to the message box.</p>
 
     <label class="fieldLabel">Model</label>
     <div class="settingsRow">
@@ -788,6 +799,29 @@ function showUsage(u) {
     (u.eval_tokens ? ' · last reply ' + u.eval_tokens + ' tokens' : '');
   chip.classList.toggle('warn', u.percent >= 80);
 }
+function setThink(on, can) {
+  const b = $('thinkBtn');
+  const t = $('thinkToggle');
+  const enabled = can !== false;
+  if (b) {
+    b.disabled = !enabled;
+    b.classList.toggle('on', enabled && !!on);
+    b.setAttribute('aria-pressed', enabled && on ? 'true' : 'false');
+    b.title = !enabled ? 'this model has no thinking mode'
+      : (on ? 'thinking mode: on (slower, reasons first)' : 'thinking mode: off (fast)');
+  }
+  if (t) { t.checked = enabled && !!on; t.disabled = !enabled; }
+}
+function setSight(can) {
+  const disabled = can === false;
+  ['screenBtn', 'attach'].forEach(id => {
+    const b = $(id);
+    if (!b) return;
+    b.disabled = disabled;
+    b.title = disabled ? 'this model is text-only - it cannot read images'
+      : (id === 'screenBtn' ? 'look at my screen' : 'attach an image');
+  });
+}
 function loadVoices() {
   fetch('/api/state', {headers: authHeaders()}).then(r => r.json()).then(d => {
     const sel = $('voiceSel');
@@ -802,6 +836,8 @@ function loadVoices() {
     else if (sel.options.length) currentVoice = sel.options[0].value;
     setBody(d.body);
     showUsage(d.usage);
+    setThink(d.think, d.can_think);
+    setSight(d.can_see);
     $('bodyChip').title = d.model + ' · ctx ' + d.ctx;
   }).catch(() => {});
 }
@@ -814,6 +850,8 @@ async function refreshBody() {
     showUsage(d.usage);
     setModelLabel(d.model);
     $('toolsToggle').checked = d.tools !== false;
+    setThink(d.think, d.can_think);
+    setSight(d.can_see);
     if ($('ctxNote')) {
       $('ctxNote').textContent = 'Context window: ' + fmtTokens(d.ctx) + ' tokens. ' +
         'A bigger window remembers more but needs more memory.';
@@ -1628,6 +1666,28 @@ $('toolsToggle').onchange = async () => {
     toast(on ? 'Laptop tools on' : 'Laptop tools off - chat only');
   } catch (e) {
     $('toolsToggle').checked = !on;
+    toast('Could not save that: ' + e.message);
+  }
+};
+$('thinkBtn').onclick = async () => {
+  const on = !$('thinkBtn').classList.contains('on');
+  try {
+    await post('/api/settings', {think: on});
+    setThink(on, true);
+    toast(on ? 'Thinking on - she reasons first, so replies take longer'
+             : 'Thinking off - fast replies');
+  } catch (e) {
+    toast('Could not save that: ' + e.message);
+  }
+};
+$('thinkToggle').onchange = async () => {
+  const on = $('thinkToggle').checked;
+  try {
+    await post('/api/settings', {think: on});
+    setThink(on, true);
+    toast(on ? 'Thinking on' : 'Thinking off - fast replies');
+  } catch (e) {
+    $('thinkToggle').checked = !on;
     toast('Could not save that: ' + e.message);
   }
 };

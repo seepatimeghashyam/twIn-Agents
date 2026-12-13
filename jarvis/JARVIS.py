@@ -1194,7 +1194,22 @@ def edit_file(path, old, new):
 
 def _files_with(text, limit=8):
     """Project files that contain this text (used to correct a guessed path)."""
-    hits = _rg_search(re.escape(str(text)[:60]), state["root"])
+    needle = str(text)[:60]
+    hits = _rg_search(re.escape(needle), state["root"])
+    if hits is None:
+        # No ripgrep (a fresh Windows runner, a locked-down machine): scan the
+        # project directly instead of silently losing the correction hint.
+        hits = []
+        for p in iter_files(state["root"], code_only=True, limit=INDEX_MAX_FILES):
+            try:
+                if p.stat().st_size > MAX_FILE_BYTES or is_binary_file(p):
+                    continue
+                if needle.lower() in read_text(p).lower():
+                    hits.append(f"{rel(p)}:1:")
+            except (OSError, UnicodeError):
+                continue
+            if len(hits) >= limit:
+                break
     seen = []
     for h in hits or []:
         f = h.split(":", 1)[0]

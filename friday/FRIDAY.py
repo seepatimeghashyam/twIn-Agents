@@ -3094,7 +3094,10 @@ _SURVEY_RX = re.compile(
     r"summar(?:y|ise|ize)|overview|outline)\b", re.I)
 _UNIT_RX = re.compile(r"\bunit\s*[-_ ]?(\d{1,2})\b", re.I)
 _ALL_FILES_RX = re.compile(r"\b(?:all|every|each|them|these|those|both|folder)\b", re.I)
-_PATH_START_RX = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]|~[\\/])")
+# A path can start with a Windows drive, a UNC share, ~/, or a POSIX root.
+# The lookbehind keeps "http://", "and/or" and "1/2" from looking like paths.
+_PATH_START_RX = re.compile(
+    r"(?:(?<![\w])[A-Za-z]:[\\/]|(?<![\w])\\\\[^\\\s]|(?<![\w])~[\\/]|(?<![\w:/])/)")
 _GENERIC_STEMS = frozenset({"note", "notes", "unit", "units", "test", "tests",
                             "scheme", "syllabus", "question", "questions", "solution",
                             "solutions"})

@@ -206,6 +206,20 @@ def test_the_orb_is_gone():
     assert not (FRIDAY_DIR / "simple_chat.html").exists()
 
 
+def test_the_mic_records_locally_and_sends_the_clip_to_the_local_server():
+    """Audio goes to /api/stt, not to a browser vendor, whenever it can."""
+    html = _html()
+
+    assert "new MediaRecorder(" in html
+    assert "post('/api/stt', { audio, mime })" in html
+    assert "navigator.mediaDevices.getUserMedia({ audio: true })" in html
+    assert "function stopTracks(" in html          # the OS mic light goes out
+    assert "audio/webm;codecs=opus" in html
+    # The browser's own speech service is only a fallback, and says so.
+    assert "function startBrowserSpeech()" in html
+    assert "may use your browser vendor" in html
+
+
 def _renderer_source(html):
     start = html.index("function esc(s)")
     end = html.index("/* ---------------------------------------------------------------- copy */")

@@ -6,7 +6,7 @@ Both are deliberately single-file; shared tests and CI live at the root.
 ## Commands
 
 - Test: `python -m pytest -q tests`
-- Lint: `python -m ruff check jarvis tests`
+- Lint: `python -m ruff check .`
 - Score: `python jarvis/scorecard/run_agent_evals.py`
 - JARVIS: `python jarvis/JARVIS.py`
 - FRIDAY UI: `python friday/friday_ui.py`

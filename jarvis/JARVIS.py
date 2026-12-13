@@ -1626,6 +1626,12 @@ def git_state():
     return "\n\n".join(parts)
 
 
+def _commit_failure(step, out):
+    """A one-line reason a checkpoint did not happen, so it is never silent."""
+    first = next((ln.strip() for ln in str(out or "").splitlines() if ln.strip()), "no output")
+    return f"skipped auto-commit: {step} failed ({first[:160]})"
+
+
 def auto_commit():
     """Checkpoint the files this turn edited. Returns a message when a commit was made."""
     if not (state.get("auto_commit", AUTO_COMMIT) and state["edited"] and git_repo()):
@@ -1642,12 +1648,14 @@ def auto_commit():
     msg = "jarvis: " + re.sub(r"\s+", " ", (state.get("task") or "checkpoint")).strip()[:72]
     code, out = git(["add", "-A", "--", *paths])
     if code != 0:
-        log(f"GIT add failed: {out[:200]}")
-        return ""
+        log(f"GIT add failed: {out[:400]}")
+        return _commit_failure("git add", out)
     code, out = git(["commit", "-m", msg, "--", *paths])
     if code != 0:
-        log(f"GIT commit failed: {out[:200]}")
-        return ""
+        # A missing user.name/email, a hook, or a lock file used to come back as
+        # an empty string, which reads exactly like "there was nothing to commit".
+        log(f"GIT commit failed: {out[:400]}")
+        return _commit_failure("git commit", out)
     state["edited"] = []
     log(f"GIT {msg}")
     return f"{msg} ({len(paths)} file{'s' if len(paths) != 1 else ''})"

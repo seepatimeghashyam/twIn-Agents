@@ -21,9 +21,12 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pytest ruff
+          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-dev.txt
       - name: Lint
-        run: python -m ruff check .
+        run: |
+          python -m ruff --version
+          python -m ruff check --output-format=github .
       - name: Compile
         run: |
           python -m py_compile jarvis/JARVIS.py friday/FRIDAY.py friday/friday_ui.py friday/tts_speak.py friday/stt.py friday/docs.py

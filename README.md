@@ -67,7 +67,7 @@ instead of adapting a framework built for a datacenter.
 
 ## Requirements
 
-- Python **3.10+**
+- Python **3.12** (what CI tests; the code targets 3.10+ syntax)
 - [Ollama](https://ollama.com/download) running locally
 - Windows, macOS, or Linux (Windows is the tested path; shell tool switches to
   `bash` elsewhere)
@@ -76,7 +76,7 @@ Pull the models:
 
 ```bash
 ollama pull qwen2.5-coder:7b   # JARVIS
-ollama pull qwen3.5:4b         # FRIDAY  (any small chat model works)
+ollama pull qwen3.5-9b-text    # FRIDAY (the default; qwen3.5:4b is the lighter fallback)
 ```
 
 Install Python deps:

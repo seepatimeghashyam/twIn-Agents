@@ -5,7 +5,7 @@ Run:  python friday/friday_ui.py   (from the repo root)
 Then open  http://127.0.0.1:8765  (it opens automatically).
 
 What it is:
-  * a reactive sphere that breathes when idle, swells with your voice, pulses when she talks
+  * a text-first chat window with an offline voice: no canvas, no animation
   * push-to-talk mic (local Whisper transcription) + spoken replies (offline neural voices)
   * full FRIDAY agent loop behind it: files, PowerShell, web, memory, her real body sensors
   * binds to 127.0.0.1 only; nothing leaves the machine except a web search she chooses to run
@@ -666,6 +666,39 @@ class DeltaSink:
             self.alive = False
 
 
+_CONFIRM_LOCK = threading.Lock()
+_CONFIRM_WAITERS = {}
+
+
+def request_confirmation(prompt, handler, timeout=120.0):
+    """Ask the browser and wait for Allow/Deny. Timeout or a closed tab is a deny."""
+    cid = secrets.token_hex(8)
+    event = threading.Event()
+    with _CONFIRM_LOCK:
+        _CONFIRM_WAITERS[cid] = {"event": event, "allow": False}
+    try:
+        handler.event({"type": "confirm", "id": cid, "prompt": str(prompt)})
+        event.wait(timeout)
+        with _CONFIRM_LOCK:
+            return bool(_CONFIRM_WAITERS.get(cid, {}).get("allow"))
+    except OSError:
+        return False
+    finally:
+        with _CONFIRM_LOCK:
+            _CONFIRM_WAITERS.pop(cid, None)
+
+
+def resolve_confirmation(cid, allow):
+    """Called by /api/confirm; returns False for an unknown or expired id."""
+    with _CONFIRM_LOCK:
+        waiter = _CONFIRM_WAITERS.get(cid)
+        if not waiter:
+            return False
+        waiter["allow"] = bool(allow)
+    waiter["event"].set()
+    return True
+
+
 def _can_think():
     """True unless the model positively reports it has no thinking mode."""
     caps = F.model_capabilities()
@@ -851,10 +884,16 @@ class Handler(BaseHTTPRequestHandler):
                     with _lock:
                         STATE["turn"] = STATE.get("turn", 0) + 1
                         this_turn = STATE["turn"]
-                        reply, trace = run_turn(
-                            text, on_delta=sink, on_status=sink.status,
-                            image=image, image_label=image_label,
-                            is_cancelled=lambda: STATE.get("cancel_turn") == this_turn)
+                        previous_confirm = F.state.get("confirm_ui")
+                        F.state["confirm_ui"] = (
+                            lambda prompt: request_confirmation(prompt, self))
+                        try:
+                            reply, trace = run_turn(
+                                text, on_delta=sink, on_status=sink.status,
+                                image=image, image_label=image_label,
+                                is_cancelled=lambda: STATE.get("cancel_turn") == this_turn)
+                        finally:
+                            F.state["confirm_ui"] = previous_confirm
                         chat = current_chat()
                     self.event({
                         "type": "done", "reply": reply, "trace": trace, "body": F.body_status(),
@@ -947,6 +986,11 @@ class Handler(BaseHTTPRequestHandler):
             # of waiting for it; run_turn drops its partial output.
             STATE["cancel_turn"] = STATE.get("turn")
             self._send(200, json.dumps({"ok": True}))
+        elif route == "/api/confirm":
+            cid = (data.get("id") or "").strip()
+            ok = bool(re.fullmatch(r"[0-9a-f]{8,64}", cid)) and resolve_confirmation(
+                cid, data.get("allow"))
+            self._send(200, json.dumps({"ok": ok}))
         elif route == "/api/settings":
             if "tools" in data:
                 F.state["tools"] = bool(data.get("tools"))

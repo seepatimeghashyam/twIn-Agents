@@ -11,4 +11,4 @@ select = ["E4", "E7", "E9", "F", "I"]
 # `JARVIS` to `jarvis/`, so Ruff would call them first-party there and
 # third-party on Linux, demanding a different import order on each OS. Naming
 # them explicitly keeps Windows, Linux, and CI in agreement.
-known-first-party = ["FRIDAY", "JARVIS"]
+known-first-party = ["FRIDAY", "JARVIS", "guard"]

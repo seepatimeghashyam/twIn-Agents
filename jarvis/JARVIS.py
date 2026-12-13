@@ -55,6 +55,11 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+import guard  # noqa: E402  (shared permission rules live at the repo root)
+
 # ---------------------------------------------------------------- config
 NAME = "JARVIS"
 MODEL = "qwen2.5-coder:7b"
@@ -2426,13 +2431,24 @@ def call_tool(name, args):
     if state.get("read_only") and (name in DANGEROUS_TOOLS or name == "run_command"):
         return f"ERROR: read-only mode: {name} is disabled this run."
     args = alias_args(norm_args(args))
+    decision = guard.check("jarvis", name, args, state["root"],
+                           confirm=bool(state.get("confirm") or state.get("tainted")),
+                           audit_dir=jdir())
+    if decision.deny:
+        return f"ERROR: denied - {decision.reason}"
     missing = [k for k in _REQUIRED.get(name, []) if not _real_arg(args.get(k), k)]
     if missing:
         return ("ERROR: " + ", ".join(f"'{k}'" for k in missing)
                 + " need real value(s), not a placeholder." + _arg_hint(name, args))
-    if name in DANGEROUS_TOOLS and state.get("tainted"):
-        if not ask_ok(f"Untrusted web/file content entered this turn. Still run {name}?", force=True):
-            return "Cancelled: confirmation required because untrusted content entered this turn."
+    if name in DANGEROUS_TOOLS and (state.get("tainted") or decision.ask):
+        if state.get("tainted"):
+            prompt = f"Untrusted web/file content entered this turn. Still run {name}?"
+        else:
+            prompt = f"{name}: {decision.reason}. Allow it?"
+        if not ask_ok(prompt, force=True):
+            if state.get("tainted"):
+                return "Cancelled: confirmation required because untrusted content entered this turn."
+            return f"Cancelled: {decision.reason}. The action was not run."
     try:
         result = str(fn(args))
     except KeyError as e:

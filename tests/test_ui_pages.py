@@ -197,6 +197,17 @@ def test_a_blocked_command_reaches_the_person_not_just_the_hover():
     assert "note.className = 'notice';" in html
 
 
+def test_a_risky_tool_asks_with_allow_and_deny_in_the_chat():
+    html = _html()
+
+    assert 'id="confirmBar"' in html
+    assert 'id="confirmAllow"' in html and 'id="confirmDeny"' in html
+    assert "function showConfirm(" in html
+    assert "ev.type === 'confirm'" in html
+    assert "post('/api/confirm', {id, allow})" in html
+    assert "if (confirmId) answerConfirm(false);" in html   # Stop releases the wait
+
+
 def test_the_orb_is_gone():
     html = _html()
 
@@ -214,6 +225,7 @@ def test_the_mic_records_locally_and_sends_the_clip_to_the_local_server():
     assert "post('/api/stt', { audio, mime })" in html
     assert "navigator.mediaDevices.getUserMedia({ audio: true })" in html
     assert "function stopTracks(" in html          # the OS mic light goes out
+    assert "function watchSilence(" in html        # stops after a pause
     assert "audio/webm;codecs=opus" in html
     # The browser's own speech service is only a fallback, and says so.
     assert "function startBrowserSpeech()" in html

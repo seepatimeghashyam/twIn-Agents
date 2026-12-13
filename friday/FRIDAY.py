@@ -38,6 +38,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -49,6 +50,11 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+import guard  # noqa: E402  (shared permission rules live at the repo root)
 
 try:
     import docs
@@ -104,7 +110,7 @@ state = {"cwd": Path.home(), "confirm": False, "speak": False,
          "model": MODEL, "ctx": NUM_CTX, "summary": "",
          "think": False, "think_ok": True, "prompt_tokens": 0, "eval_tokens": 0,
          "study": None, "study_subject": None, "tainted": False, "ui": False,
-         "tools": True}
+         "confirm_ui": None, "tools": True}
 
 
 class _LazyClient:
@@ -158,6 +164,13 @@ def ask_ok(prompt, force=False):
     """Ask before a risky action. Never block an HTTP thread waiting for stdin."""
     if not force and not state["confirm"]:
         return True
+    asker = state.get("confirm_ui")
+    if callable(asker):
+        # The browser bridges this to an Allow/Deny card over /api/confirm.
+        try:
+            return bool(asker(prompt))
+        except Exception:
+            return False
     if state.get("ui"):
         return False
     try:
@@ -992,13 +1005,24 @@ def call_tool(name, args):
     if not fn:
         return f"Unknown tool: {name}"
     args = norm_args(args)
+    decision = guard.check("friday", name, args, state["cwd"],
+                           confirm=bool(state.get("confirm") or state.get("tainted")),
+                           audit_dir=DATA_DIR)
+    if decision.deny:
+        return f"Tool error: denied - {decision.reason}"
     missing = [k for k in _REQUIRED.get(name, []) if not _real_arg(args.get(k), k)]
     if missing:
         return "Tool error: " + ", ".join(f"'{k}'" for k in missing) + " need a real value, not a placeholder."
-    if name in DANGEROUS_TOOLS and state.get("tainted"):
-        if not ask_ok(f"Untrusted web or file content entered this turn. Still run {name}?", force=True):
-            return ("Confirmation needed: untrusted web or file content entered this turn. "
-                    "Tell the user what you want to run and why, then wait for their next message.")
+    if name in DANGEROUS_TOOLS and (state.get("tainted") or decision.ask):
+        if state.get("tainted"):
+            prompt = f"Untrusted web or file content entered this turn. Still run {name}?"
+        else:
+            prompt = f"{name}: {decision.reason}. Allow it?"
+        if not ask_ok(prompt, force=True):
+            if state.get("tainted"):
+                return ("Confirmation needed: untrusted web or file content entered this turn. "
+                        "Tell the user what you want to run and why, then wait for their next message.")
+            return f"Confirmation needed: {decision.reason}. The action was not run."
     try:
         out = str(fn(args))
     except KeyError as e:

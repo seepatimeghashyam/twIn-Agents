@@ -122,6 +122,18 @@ body[data-state="listening"] .dot{background:#5fb3a1}
 .notice{margin-top:6px; font-size:11.5px; line-height:1.55; color:#e0af68;
   border-left:2px solid rgba(224,175,104,.5); padding:2px 0 2px 10px;
   max-width:100%}
+.confirmBar{position:fixed; right:22px; bottom:112px; z-index:80;
+  width:min(430px, calc(100vw - 44px)); background:var(--panel);
+  border:1px solid rgba(224,175,104,.45); border-radius:14px; padding:14px 16px;
+  box-shadow:0 18px 44px rgba(0,0,0,.6)}
+.confirmBar[hidden]{display:none}
+.confirmBar .q{font-size:12.5px; line-height:1.55; color:var(--fg);
+  white-space:pre-wrap; max-height:180px; overflow:auto}
+.confirmBar .row{display:flex; gap:8px; justify-content:flex-end; margin-top:12px}
+.confirmBar button{font-size:12px; padding:7px 15px; border-radius:9px; cursor:pointer;
+  border:1px solid var(--line); background:transparent; color:var(--fg)}
+.confirmBar button.allow{background:var(--accent); border-color:var(--accent);
+  color:#07101f; font-weight:600}
 .msgActions{display:flex; gap:4px; opacity:0; transition:opacity .14s; margin-top:-2px}
 .msg.bot:hover .msgActions{opacity:1}
 .msgActions button{font-size:11px; padding:2px 8px; border-radius:6px; cursor:pointer;
@@ -428,6 +440,14 @@ try {
     <div class="hint">Enter to send · Shift+Enter for a new line · runs on this laptop, nothing leaves it</div>
     <input type="file" id="filePick" accept="image/*" hidden />
   </div>
+
+  <div class="confirmBar" id="confirmBar" hidden role="alertdialog" aria-live="assertive">
+    <div class="q" id="confirmText"></div>
+    <div class="row">
+      <button id="confirmDeny">Deny</button>
+      <button id="confirmAllow" class="allow">Allow</button>
+    </div>
+  </div>
 </main>
 
 <div class="overlay" id="studyOverlay">
@@ -518,7 +538,7 @@ async function post(path, body) {
 }
 
 /* Read /api/chat's SSE body, calling onDelta for each text chunk. */
-async function chatStream(text, onDelta, onStatus, image, signal) {
+async function chatStream(text, onDelta, onStatus, onConfirm, image, signal) {
   const payload = {text, stream: true};
   if (image) { payload.image = image.name; payload.image_name = image.label; }
   const r = await fetch('/api/chat', {
@@ -541,6 +561,7 @@ async function chatStream(text, onDelta, onStatus, image, signal) {
       try { ev = JSON.parse(frame.slice(6)); } catch (e) { continue; }
       if (ev.type === 'delta') onDelta(ev.text || '');
       else if (ev.type === 'status') onStatus(ev.text || '');
+      else if (ev.type === 'confirm') { if (onConfirm) onConfirm(ev); }
       else if (ev.type === 'done') final = ev;
       else if (ev.type === 'error') throw new Error(ev.text || 'stream error');
     }
@@ -1051,6 +1072,7 @@ async function speak(text) {
 // The browser's own SpeechRecognition is a labelled fallback for machines
 // without the optional STT package, because it may send audio to the vendor.
 let recStream = null, recorder = null, recChunks = [], recTimer = 0, recBusy = false;
+let recAudio = null, recMeter = 0, recHeard = false, recQuietAt = 0;
 let serverStt = true;
 let recog = null, recogOn = false, finalText = '';
 const MIC_ERRORS = {
@@ -1084,6 +1106,37 @@ function noteStt(d) {
 function stopTracks(stream) {
   if (!stream) return;
   try { stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+}
+function stopMeter() {
+  if (recMeter) { clearInterval(recMeter); recMeter = 0; }
+  if (recAudio) { try { recAudio.close(); } catch (e) {} recAudio = null; }
+  recHeard = false; recQuietAt = 0;
+}
+function watchSilence(stream) {
+  // Stop on its own after a spoken phrase plus ~1.2 s of quiet, so the person
+  // does not have to tap again; the 60 s cap below still applies.
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  try {
+    recAudio = new AC();
+    if (recAudio.state === 'suspended') recAudio.resume().catch(() => {});
+    const source = recAudio.createMediaStreamSource(stream);
+    const analyser = recAudio.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    const buf = new Float32Array(analyser.fftSize);
+    recMeter = setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      const now = Date.now();
+      if (rms > 0.015) { recHeard = true; recQuietAt = 0; return; }
+      if (!recHeard) return;
+      if (!recQuietAt) recQuietAt = now;
+      else if (now - recQuietAt > 1200) stopRecording();
+    }, 80);
+  } catch (e) { stopMeter(); }
 }
 function preferredMime() {
   const types = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/webm',
@@ -1128,7 +1181,8 @@ async function startRecording() {
     return;
   }
   setState('listening');
-  toast('recording - tap the mic again to stop');
+  watchSilence(stream);
+  toast('recording - pause when done, or tap the mic to stop');
   recTimer = setTimeout(() => { toast('60 s limit - transcribing'); stopRecording(); }, 60000);
 }
 function stopRecording() {
@@ -1137,6 +1191,7 @@ function stopRecording() {
 }
 function abortRecording(msg) {
   clearTimeout(recTimer); recTimer = 0;
+  stopMeter();
   if (recorder) {
     try { recorder.onstop = null; recorder.onerror = null; } catch (e) {}
     try { if (recorder.state !== 'inactive') recorder.stop(); } catch (e) {}
@@ -1149,6 +1204,7 @@ function abortRecording(msg) {
 async function transcribeRecording() {
   if (!recBusy) return;                    // aborted while the recorder was closing
   clearTimeout(recTimer); recTimer = 0;
+  stopMeter();
   const mime = (recorder && recorder.mimeType) || 'audio/webm';
   const blob = new Blob(recChunks, { type: mime });
   stopTracks(recStream);
@@ -1235,9 +1291,34 @@ window.addEventListener('pagehide', () => { stopTracks(recStream); });
 let shownMessages = [];
 let renderSeq = 0;          // bumped when the visible chat changes
 let chatAbort = null;       // the live turn, so Stop can cut it
+let confirmId = null;
+function showConfirm(ev) {
+  confirmId = (ev && ev.id) || null;
+  $('confirmText').textContent = (ev && ev.prompt) || 'Allow this action?';
+  $('confirmBar').hidden = false;
+  $('confirmAllow').focus();
+}
+function closeConfirm() {
+  confirmId = null;
+  $('confirmBar').hidden = true;
+}
+async function answerConfirm(allow) {
+  const id = confirmId;
+  closeConfirm();
+  if (!id) return;
+  try {
+    await post('/api/confirm', {id, allow});
+  } catch (e) {
+    toast('confirm: ' + (e.message || 'could not send the answer'));
+  }
+}
+$('confirmAllow').onclick = () => answerConfirm(true);
+$('confirmDeny').onclick = () => answerConfirm(false);
+
 function abortTurn() {
   // Tell the server to drop the turn too, so a stopped reply is never saved
   // and shown again after a reload.
+  if (confirmId) answerConfirm(false);   // let the waiting tool call finish now
   fetch('/api/stop', {method: 'POST', headers: jsonHeaders(), body: '{}'})
     .catch(() => {});
   if (chatAbort) { try { chatAbort.abort(); } catch (e) {} }
@@ -1651,6 +1732,7 @@ async function grabScreen() {
 async function send(text) {
   text = (text || $('inp').value || '').trim();
   if (busy) return;
+  closeConfirm();                     // a stale card belongs to a finished turn
   // An image still uploading must ride with this message, not the next one.
   if (uploadTask) { try { await uploadTask; } catch (e) {} }
   const shot = pendingImage;
@@ -1690,7 +1772,7 @@ async function send(text) {
       if (!raf) raf = requestAnimationFrame(flush);
     }, (msg) => {
       if (alive() && !streamed) b.textContent = msg;
-    }, shot, ctrl.signal);
+    }, (ev) => showConfirm(ev), shot, ctrl.signal);
     if (!alive()) return;
     if (raf) { cancelAnimationFrame(raf); flush(); }
     b.classList.remove('typing');
@@ -1718,7 +1800,7 @@ async function send(text) {
         const note = document.createElement('div');
         note.className = 'notice';
         note.textContent = 'I stopped before running a command: this turn had already ' +
-          'read untrusted web or file content. Say it again and I will run it.';
+          'read untrusted web or file content.';
         wrap.appendChild(note);
       }
     }
@@ -1738,6 +1820,7 @@ async function send(text) {
   } finally {
     busy = false; $('send').disabled = false; $('stop').hidden = true;
     chatAbort = null;
+    closeConfirm();
     if (!speaking) setState('idle');
   }
 }

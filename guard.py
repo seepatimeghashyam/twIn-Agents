@@ -12,6 +12,10 @@ The rules are intentionally narrow. Reads stay quiet, because both agents are
 asked to open the user's own documents. Credential stores and operating-system
 directories are denied outright, and the audit trail records a digest of the
 arguments, never the file contents or the command text.
+
+The same module also carries provenance: untrusted text (a web page, a document,
+a command whose output read a file) leaves a record with its source and turn, so
+a confirmation still happens when the injection arrives one message earlier.
 """
 
 import hashlib
@@ -143,6 +147,68 @@ def _command_touches_protected(command):
 def digest(args):
     raw = json.dumps(args or {}, sort_keys=True, default=str, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------- provenance
+# Untrusted text does not become trusted by waiting one turn. Every source that
+# enters the conversation leaves a small record (source, kind, turn, digest of
+# the text); only a person's approval marks that record reviewed, and only
+# records still inside the context window can force a confirmation. The text
+# itself is hashed, never stored, so a chat file never becomes a secret store.
+TAINT_WINDOW = 8
+TAINT_KEEP = 64
+
+
+def _digest(text):
+    return hashlib.sha256(str(text or "").encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def mark(state, source, kind, text=""):
+    """Remember that untrusted content entered the conversation."""
+    turn = int(state.get("turn") or 0)
+    rid = _digest(f"{kind}|{source}|{text}")
+    items = state.setdefault("untrusted", [])
+    for old in items:
+        if old.get("id") == rid:
+            old["turn"] = max(int(old.get("turn") or 0), turn)
+            break
+    else:
+        items.append({"id": rid, "source": str(source)[:160],
+                      "kind": str(kind)[:24], "turn": turn, "reviewed": False})
+        del items[:-TAINT_KEEP]
+    state["tainted"] = bool(pending(state))
+    return rid
+
+
+def pending(state):
+    """Unreviewed records still close enough to the live conversation to matter."""
+    now = int(state.get("turn") or 0)
+    return [r for r in state.get("untrusted") or []
+            if not r.get("reviewed") and now - int(r.get("turn") or 0) < TAINT_WINDOW]
+
+
+def review(state, records=None):
+    """Mark the records the person just approved as reviewed, and nothing else."""
+    chosen = {r.get("id") for r in (records if records is not None else pending(state))}
+    for r in state.get("untrusted") or []:
+        if r.get("id") in chosen:
+            r["reviewed"] = True
+    state["tainted"] = bool(pending(state))
+    return state["tainted"]
+
+
+def describe(records, limit=3):
+    """Where the untrusted text came from, for a confirmation prompt."""
+    parts = []
+    for r in records[:limit]:
+        source = str(r.get("source") or "").strip() or "untrusted content"
+        kind = str(r.get("kind") or "").strip()
+        label = f"{source} ({kind})" if kind and kind != "unknown" else source
+        parts.append(f"{label}, turn {int(r.get('turn') or 0) + 1}")
+    if not parts:
+        return "untrusted content"
+    extra = "" if len(records) <= limit else f", and {len(records) - limit} more"
+    return "; ".join(parts) + extra
 
 
 def audit(audit_dir, event):

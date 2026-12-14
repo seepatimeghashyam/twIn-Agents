@@ -383,7 +383,7 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
     """
     # Work on a copy so a failed turn never leaves a half-written conversation behind.
     # Compact first: the browser UI otherwise grows until the context overflows (F-2).
-    F.state["tainted"] = False
+    F.new_turn()
     tools_on = bool(F.state.get("tools", True))
     image = (image or "").strip()
     image_dropped = ""
@@ -409,7 +409,7 @@ def run_turn(user_text, on_delta=None, on_status=None, image=None, image_label="
     if image:
         entry["image"] = image
         entry["image_name"] = image_label or image
-        F.state["tainted"] = True
+        F.guard.mark(F.state, image_label or image, "image", image)
     msgs.append(entry)
     trace, final_text, seen = [], "", {}
     final_truncated = False
@@ -591,6 +591,12 @@ def open_chat(cid=None):
     STATE["messages"] = list(chat.get("messages") or [])
     STATE["summary"] = chat.get("summary") or ""
     F.state["summary"] = STATE["summary"]
+    # Provenance travels with the chat: a reopened conversation still knows
+    # which untrusted sources are in its context window.
+    F.state["untrusted"] = [dict(r) for r in (chat.get("untrusted") or [])
+                            if isinstance(r, dict)]
+    F.state["turn"] = int(chat.get("turn") or 0)
+    F.state["tainted"] = bool(F.guard.pending(F.state))
     # The header reports context use immediately; Ollama corrects it on the next turn.
     F.state["prompt_tokens"] = F.est(F.system_prompt()) + sum(
         F.msg_tokens(m) for m in STATE["messages"])
@@ -614,6 +620,8 @@ def current_chat():
     chat = F.load_chat(STATE["chat_id"]) or {"id": STATE["chat_id"], "title": "New chat"}
     chat["messages"] = STATE["messages"]
     chat["summary"] = STATE["summary"]
+    chat["untrusted"] = [dict(r) for r in F.state.get("untrusted") or []]
+    chat["turn"] = int(F.state.get("turn") or 0)
     return chat
 
 
@@ -627,6 +635,8 @@ def persist_chat():
         return None
     chat["messages"] = STATE["messages"]
     chat["summary"] = STATE["summary"]
+    chat["untrusted"] = [dict(r) for r in F.state.get("untrusted") or []]
+    chat["turn"] = int(F.state.get("turn") or 0)
     if chat.get("title") in (None, "", "New chat"):
         chat["title"] = F.auto_title(chat["messages"])
     return F.save_chat(chat)

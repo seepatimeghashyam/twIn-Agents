@@ -43,6 +43,8 @@ def friday(tmp_path, monkeypatch):
     monkeypatch.setitem(F.state, "eval_tokens", 0)
     monkeypatch.setitem(F.state, "confirm", False)
     monkeypatch.setitem(F.state, "tainted", False)
+    monkeypatch.setitem(F.state, "untrusted", [])
+    monkeypatch.setitem(F.state, "turn", 0)
     monkeypatch.setitem(F.state, "ui", False)
     F._WEB_CACHE.update(key=None, text="", at=0.0)
     # These two probes talk to a live Ollama; tests must not depend on what is loaded.
@@ -59,6 +61,8 @@ def jarvis(tmp_path, monkeypatch):
     monkeypatch.setitem(JARVIS.state, "undo", [])
     monkeypatch.setitem(JARVIS.state, "edited", [])
     monkeypatch.setitem(JARVIS.state, "tainted", False)
+    monkeypatch.setitem(JARVIS.state, "untrusted", [])
+    monkeypatch.setitem(JARVIS.state, "turn", 0)
     monkeypatch.setitem(JARVIS.state, "auto_commit", JARVIS.AUTO_COMMIT)
     monkeypatch.setitem(JARVIS.state, "dirty_before", set())
     monkeypatch.setitem(JARVIS.state, "test_on", True)

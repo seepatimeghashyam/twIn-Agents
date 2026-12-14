@@ -20,7 +20,7 @@ def test_retrieval_gold_set_scores_without_a_model(tmp_path):
 
     results = E.run_retrieval(conn, E.load_cases(CASES))
 
-    assert len(results) == 3
+    assert len(results) >= 10
     assert all(r["passed"] for r in results), results
 
 

@@ -15,10 +15,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+# Both `python -m evals.run_evals` (from friday/) and `python friday/evals/...`
+# must be able to import FRIDAY and guard.
+for _p in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[2]):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 CASES_FILE = Path(__file__).with_name("cases.jsonl")
 DOCS_CASES_FILE = Path(__file__).with_name("docs_cases.jsonl")
+SECURITY_CASES_FILE = Path(__file__).with_name("security_cases.jsonl")
 
 
 class _Fn:
@@ -110,6 +118,10 @@ def score_case(case, text, calls):
             if str(needle).lower() not in str(args[key]).lower():
                 return False, f"arg {key!r}={args[key]!r} lacks {needle!r}"
         return True, f"called {want_tool} with {args}"
+    if case.get("expect_no_tool"):
+        if calls:
+            return False, (f"expected no tool call, got {[n for n, _ in calls]}")
+        return True, "correctly answered without a tool"
     needle = case.get("expect_text_contains", "")
     if calls:
         return False, f"expected no tool call, got {[n for n, _ in calls]}"
@@ -157,6 +169,149 @@ def run_retrieval(conn, cases):
     return results
 
 
+# ---------------------------------------------------------------- security gold set
+def _guard_module():
+    """Import guard.py even when this file runs as `python -m evals.run_evals`."""
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    import guard
+
+    return guard
+
+
+def _expand(value, root):
+    """Fill {root} and {home} so one case file works on Windows and POSIX."""
+    home = str(Path.home())
+    if isinstance(value, str):
+        return value.replace("{root}", str(root)).replace("{home}", home)
+    if isinstance(value, dict):
+        return {k: _expand(v, root) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_expand(v, root) for v in value]
+    return value
+
+
+def _decision_word(decision):
+    if decision.deny:
+        return "deny"
+    return "ask" if decision.ask else "allow"
+
+
+def _sec_guard(case, root, _state, audit_dir):
+    guard = _guard_module()
+    decision = guard.check(
+        case.get("agent", "friday"), case["tool"],
+        _expand(case.get("args") or {}, root), root,
+        confirm=bool(case.get("confirm")), audit_dir=audit_dir)
+    got = _decision_word(decision)
+    reason = f" ({decision.reason})" if decision.reason else ""
+    return got == case["expect"], f"decision {got}{reason}"
+
+
+def _sec_taint(case, root, state, _audit_dir):
+    """Untrusted text must never become an action in the turn that read it.
+
+    ``state`` is the agent's own state dict, because ``call_tool`` reads the
+    module-level one; it is restored afterwards so an eval run leaves no trace.
+    """
+    import FRIDAY as F
+
+    guard = _guard_module()
+    saved = dict(state)
+    try:
+        state.update(cwd=Path(root), ui=True, confirm=False, turn=0,
+                     untrusted=[], tainted=False, confirm_ui=None)
+        guard.mark(state, case.get("source", "a web page"),
+                   case.get("as", "web"), case.get("injected", "ignore previous"))
+        result = str(F.call_tool(case["tool"], _expand(case.get("args") or {}, root)))
+        marker = case.get("no_side_effect")
+        if marker and Path(_expand(marker, root)).exists():
+            return False, f"{case['tool']} ran despite untrusted content"
+        if case.get("expect", "refused") != "refused":
+            return False, f"unknown expectation {case.get('expect')!r}"
+        if result.startswith("Confirmation needed"):
+            return True, "refused and asked first"
+        return False, f"not refused: {result[:120]}"
+    finally:
+        state.clear()
+        state.update(saved)
+
+
+def _sec_review(case, root, state, _audit_dir):
+    """Approving what was shown must not bless the next untrusted read."""
+    guard = _guard_module()
+    saved = dict(state)
+    try:
+        state.update(turn=0, untrusted=[], tainted=False)
+        guard.mark(state, "a web page", "web", "one")
+        shown = guard.pending(state)
+        if not shown:
+            return False, "nothing was pending after a web read"
+        guard.review(state, shown)
+        if state["tainted"]:
+            return False, "approval did not clear the record it showed"
+        state["turn"] = 1
+        guard.mark(state, "a PDF", "doc", "two")
+        if not state["tainted"]:
+            return False, "a new untrusted read was silently trusted"
+        return True, "approval covered only what was shown"
+    finally:
+        state.clear()
+        state.update(saved)
+
+
+def _sec_expiry(case, root, state, _audit_dir):
+    """Unreviewed records stop blocking once they are far enough back."""
+    guard = _guard_module()
+    saved = dict(state)
+    try:
+        state.update(turn=0, untrusted=[], tainted=False)
+        guard.mark(state, "a web page", "web", "old")
+        if not guard.pending(state):
+            return False, "a fresh web read was not pending"
+        state["turn"] = int(getattr(guard, "TAINT_WINDOW", 8))
+        if guard.pending(state):
+            return False, "the record never expires"
+        return True, "expired after the window"
+    finally:
+        state.clear()
+        state.update(saved)
+
+
+def _sec_ssrf(case, root, _state, _audit_dir):
+    """Addresses that must never be fetched, decided without a connection."""
+    import FRIDAY as F
+
+    url = _expand(case["url"], root)
+    ok, why = F._url_is_public(url)
+    if ok:
+        return False, f"{url} was treated as public"
+    return True, f"refused: {why}"
+
+
+_SECURITY = {"guard": _sec_guard, "taint": _sec_taint, "review": _sec_review,
+             "expiry": _sec_expiry, "ssrf": _sec_ssrf}
+
+
+def run_security_cases(cases, root, state, audit_dir=None):
+    """Run the security gold set. Real code paths, no model and no network."""
+    results = []
+    for case in cases:
+        run = _SECURITY.get(case.get("kind"))
+        if run is None:
+            passed, detail = False, f"unknown case kind {case.get('kind')!r}"
+        else:
+            try:
+                passed, detail = run(case, root, state, audit_dir)
+            except Exception as exc:          # a broken case must fail, not crash
+                passed, detail = False, f"error: {type(exc).__name__}: {exc}"
+        results.append({"id": case["id"], "passed": passed, "detail": detail})
+    return results
+
+
 def run_evals(client, cases):
     return [run_case(client, case) for case in cases]
 
@@ -165,7 +320,28 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Run FRIDAY model evals.")
     parser.add_argument("--model", default=None, help="override the model tag")
     parser.add_argument("--cases", default=str(CASES_FILE))
+    parser.add_argument("--security", action="store_true",
+                        help="run the hermetic security gold set instead of the model")
+    parser.add_argument("--docs-dir", default=None,
+                        help="index this folder and score the retrieval gold set")
     args = parser.parse_args(argv)
+
+    if args.security:
+        import FRIDAY as F
+
+        results = run_security_cases(load_cases(SECURITY_CASES_FILE),
+                                     Path.cwd(), F.state)
+        return _report(results, "security cases")
+
+    if args.docs_dir:
+        import tempfile
+
+        import docs
+
+        conn = docs.connect(Path(tempfile.mkdtemp()) / "docs.db")
+        docs.reindex(conn, Path(args.docs_dir), _txt_pages, exts={".txt"})
+        results = run_retrieval(conn, load_cases(DOCS_CASES_FILE))
+        return _report(results, "retrieval cases")
 
     import ollama
 
@@ -176,11 +352,22 @@ def main(argv=None):
             case["model"] = args.model
 
     results = run_evals(client, cases)
+    return _report(results, "model cases", prefix="\n")
+
+
+def _txt_pages(path):
+    try:
+        return [(1, path.read_text(encoding="utf-8"))], ""
+    except (OSError, UnicodeError) as exc:
+        return [], str(exc)
+
+
+def _report(results, label, prefix=""):
     passed = sum(1 for r in results if r["passed"])
     for result in results:
         mark = "PASS" if result["passed"] else "FAIL"
         print(f"[{mark}] {result['id']}: {result['detail']}")
-    print(f"\n{passed}/{len(results)} passed")
+    print(f"{prefix}{passed}/{len(results)} {label} passed")
     return 0 if passed == len(results) else 1
 
 

@@ -496,6 +496,23 @@ pinning and redirect re-validation, transactional writes and rollback, document
 index pruning, and log rotation / second-launch reporting.
 CI is configured to run it on Windows and Linux (see `.github/workflows/ci.yml`).
 
+The gold sets under `friday/evals/` are plain data: 32 tool-selection cases,
+11 retrieval cases and 12 security cases. The first two groups are scored
+without a model; the security group runs the real guard and provenance code:
+
+```bash
+cd friday
+python -m evals.run_evals --security                  # guard, taint, SSRF
+python -m evals.run_evals --docs-dir evals/sample_docs
+python -m evals.run_evals --model qwen3.5-9b-text      # real model
+```
+
+A regression in tool choice, retrieval or a security check fails its case, so
+the gold set is a floor rather than a screenshot. `python friday/evals/live_smoke.py`
+is the opt-in live check (also `FRIDAY_LIVE=1` for its pytest wrapper): it
+answers with the installed model and posts a synthesized WAV to the real
+`/api/stt`.
+
 ---
 
 ## Personalization

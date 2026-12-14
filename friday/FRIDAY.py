@@ -293,7 +293,16 @@ def write_text_preserve(p, text):
         # content as UTF-8 instead of silently replacing characters.
         data, enc = out.encode("utf-8"), "utf-8"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def list_files(path="."):

@@ -45,6 +45,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -385,8 +386,12 @@ def read_text(p):
     return text
 
 
-def write_text_preserve(p, text):
-    """Write text back with the encoding and newlines the file was read with."""
+def write_text_preserve(p, text, expect_sha=None):
+    """Write text back atomically, with the encoding and newlines it was read with.
+
+    ``expect_sha`` pins the file's current bytes. When the file changed on disk
+    since it was read, nothing is written and False is returned.
+    """
     path = Path(p)
     enc, nl = _FILE_META.get(str(path.resolve()), ("utf-8", "\n"))
     out = str(text).replace("\r\n", "\n").replace("\r", "\n")
@@ -398,8 +403,35 @@ def write_text_preserve(p, text):
         # The new text cannot be represented in the original encoding. Keep the
         # content (UTF-8) instead of silently replacing characters.
         data, enc = out.encode("utf-8"), "utf-8"
+    if expect_sha is not None and _sha_of(path) != expect_sha:
+        return False
+    atomic_bytes(path, data)
+    return True
+
+
+def _sha_of(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def atomic_bytes(path, data):
+    """Write beside the target, then replace it, so a crash never leaves half a file."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def read_small(path, limit, tail=True):
@@ -1009,14 +1041,23 @@ def find_files(pattern, path="."):
 
 
 # ---------------------------------------------------------------- editing with safety nets
-def snapshot(p):
-    bk = None
+def _backup_file(p):
     if p.exists() and p.is_file():
         d = jdir() / "backups"
         d.mkdir(exist_ok=True)
         bk = d / f"{datetime.now():%Y%m%d_%H%M%S}_{p.name}"
         shutil.copy2(p, bk)
-    state["undo"].append((p, bk))
+        return bk
+    return None
+
+
+def snapshot(p):
+    _remember([(p, _backup_file(p))])
+
+
+def _remember(entries):
+    """Push one undo transaction (a list of files) and keep the last 50."""
+    state["undo"].append(list(entries))
     del state["undo"][:-50]
 
 
@@ -1116,12 +1157,22 @@ def make_diff(old, new):
     return cap("\n".join(d[:40]), 1800)
 
 
-def commit_write(p, new, verb):
+def commit_write(p, new, verb, validate=True):
+    # Capture the bytes before asking: a person answering the prompt can take a
+    # minute, and another editor may save the file in the meantime.
+    expect = _sha_of(p)
+    old = read_text(p) if p.exists() and p.is_file() else None
+    if validate:
+        bad = _would_compile(p, new)
+        if bad:
+            return bad
     if not ask_ok(f"{verb} {p}?"):
         return "Cancelled by user."
-    old = read_text(p) if p.exists() and p.is_file() else None
     snapshot(p)
-    write_text_preserve(p, new)
+    if not write_text_preserve(p, new, expect):
+        state["undo"].pop()
+        return ("ERROR: refused: the file changed on disk since it was read. "
+                "Re-read it and try again.")
     _VOLATILE_CACHE["t"] = 0.0
     log(f"{verb} {p}")
     parts = [f"OK: {verb} {rel(p)} ({new.count(chr(10)) + 1} lines)"]
@@ -1143,7 +1194,7 @@ def write_file(path, content, append="false"):
     if _truthy(append) and p.exists():
         old = read_text(p)
         sep = "" if old.endswith("\n") or not old else "\n"
-        return commit_write(p, old + sep + content, "appended to")
+        return commit_write(p, old + sep + content, "appended to", validate=False)
     return commit_write(p, content, "overwrote" if p.exists() else "created")
 
 
@@ -1471,20 +1522,39 @@ def edit_many(edits):
         if bad:
             return bad
         plan["new"] = text
+        plan["sha"] = _sha_of(plan["p"])
     if not ask_ok(f"apply {len(edits)} edit(s) across {len(plans)} file(s)?"):
         return "Cancelled by user."
-    parts = [f"OK: applied {len(edits)} edit(s) across {len(plans)} file(s)"]
-    for r in sorted(plans):
+    order = sorted(plans)
+    backups = {r: _backup_file(plans[r]["p"]) for r in order}
+    _remember([(plans[r]["p"], backups[r]) for r in order])
+    written = []
+    for r in order:
         plan = plans[r]
-        snapshot(plan["p"])
-        write_text_preserve(plan["p"], plan["new"])
+        if not write_text_preserve(plan["p"], plan["new"], plan["sha"]):
+            for key in reversed(written):
+                done = plans[key]
+                if backups[key] is not None:
+                    atomic_bytes(done["p"], Path(backups[key]).read_bytes())
+                else:
+                    try:
+                        done["p"].unlink()
+                    except OSError:
+                        pass
+            state["undo"].pop()
+            return (f"ERROR: edit_many rolled back; nothing was kept. {rel(plan['p'])} "
+                    "changed on disk while it was being edited. Re-read it and try again.")
+        written.append(r)
+    parts = [f"OK: applied {len(edits)} edit(s) across {len(plans)} file(s)"]
+    for r in order:
+        plan = plans[r]
         shown = rel(plan["p"])
         if shown not in state["edited"]:
             state["edited"].append(shown)
         parts.append(f"--- {shown}\n" + make_diff(plan["orig"], plan["new"]))
     _VOLATILE_CACHE["t"] = 0.0
     log(f"edit_many {len(edits)} edits in {len(plans)} files")
-    problems = [f"{r}: {chk}" for r in sorted(plans)
+    problems = [f"{r}: {chk}" for r in order
                 for chk in [check_file(plans[r]["p"])] if chk and "syntax OK" not in chk]
     parts.append("\n".join(problems) if problems else "CHECK: all edited files pass the syntax check")
     return cap("\n".join(parts), 5000)
@@ -3131,16 +3201,22 @@ def undo():
     if not state["undo"]:
         print("Nothing to undo.")
         return
-    p, bk = state["undo"].pop()
-    try:
-        if bk is not None:
-            shutil.copy2(bk, p)
-            print(f"Restored {rel(p)} from backup.")
-        else:
-            p.unlink()
-            print(f"Removed {rel(p)} (it was created by the agent).")
-    except OSError as e:
-        print(f"Undo failed: {e}")
+    entry = state["undo"].pop()
+    if isinstance(entry, tuple):          # one file, recorded before transactions
+        entry = [entry]
+    failed = []
+    for p, bk in reversed(list(entry)):
+        try:
+            if bk is not None:
+                atomic_bytes(p, Path(bk).read_bytes())
+                print(f"Restored {rel(p)} from backup.")
+            else:
+                p.unlink()
+                print(f"Removed {rel(p)} (it was created by the agent).")
+        except OSError as e:
+            failed.append(f"{rel(p)}: {e}")
+    if failed:
+        print("Undo partly failed: " + "; ".join(failed))
 
 
 def bench():

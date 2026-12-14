@@ -5,8 +5,9 @@ memory-systems unit. It is actually Unit 4, structure of computers and ISA; the
 memory notes are Unit 5. The model never called read_file at all.
 """
 
-import friday_ui as ui
 import pytest
+
+import friday_ui as ui
 
 
 def _write(folder, name, text):

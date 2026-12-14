@@ -4,9 +4,10 @@ import base64
 import sys
 from types import SimpleNamespace
 
-import friday_ui as ui
 import pytest
 import stt
+
+import friday_ui as ui
 
 
 def test_decode_payload_accepts_base64_and_mime():

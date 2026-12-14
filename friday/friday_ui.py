@@ -763,6 +763,18 @@ def _add_security_headers(handler):
         handler.send_header(name, value)
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    """A second copy has to notice that the port is taken.
+
+    The stdlib default sets SO_REUSEADDR, and on Windows that lets a second
+    socket listen on the same port, so two windows would both answer. Reuse is
+    off there; on POSIX it is safe (a live listener still refuses) and keeps a
+    quick restart from tripping over a closing socket.
+    """
+
+    allow_reuse_address = os.name != "nt"
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="application/json; charset=utf-8"):
         data = body.encode("utf-8") if isinstance(body, str) else body
@@ -1141,6 +1153,39 @@ def watch_idle(stop):
             print("[body] released the GPU")
 
 
+def startup_report():
+    """One line per problem found before serving, and never a traceback."""
+    try:
+        names = [m.get("name", "") for m in F.list_models()]
+    except Exception:
+        names = []
+    model = str(F.state.get("model") or "")
+    if not names:
+        print("[ollama] not reachable - start Ollama, then reload this page")
+    elif model and not any(n == model or n.split(":")[0] == model.split(":")[0]
+                           for n in names):
+        print(f"[ollama] model {model} is not installed: ollama pull {model}")
+    try:
+        if F.DOCS_DB.exists():
+            conn = F._docs_connect()
+            try:
+                state = conn.execute("PRAGMA quick_check").fetchone()[0]
+            finally:
+                conn.close()
+            if str(state).lower() != "ok":
+                print(f"[docs] index check reported {state!r} - rebuild it with /docs rebuild")
+    except Exception:
+        print("[docs] index could not be checked; it will rebuild on the next question")
+
+
+def bind_ui():
+    """Bind the UI port, or return None when another copy already owns it."""
+    try:
+        return LoopbackServer((HOST, PORT), Handler)
+    except OSError:
+        return None
+
+
 def main():
     F.read_memory()
     try:
@@ -1151,6 +1196,7 @@ def main():
         print(f"[uploads] cleanup skipped: {e}")
     open_fresh_chat()
     url = f"http://{HOST}:{PORT}/"
+    startup_report()
     print(f"{F.NAME} UI: {url}")
     print(f"Model {F.state['model']} | ctx {F.state['ctx']} | 'Ctrl+C' to stop")
     if TTS_ENGINE.available():
@@ -1161,10 +1207,16 @@ def main():
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     stop = threading.Event()
     threading.Thread(target=watch_idle, args=(stop,), daemon=True).start()
+    server = bind_ui()
+    if server is None:
+        print(f"{F.NAME} is already running at {url} (port {PORT} is in use).")
+        print("Close that window, or stop the other copy, then start this one again.")
+        return
     try:
-        ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+        server.serve_forever()
     finally:
         stop.set()
+        server.server_close()
 
 
 if __name__ == "__main__":

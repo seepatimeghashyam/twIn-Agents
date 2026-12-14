@@ -5,8 +5,9 @@ list_files, got three names, and then invented the contents of each one. It also
 answered "Unit 2_KBR_FFs.pdf" with "KBR = Key Block Registers" the same way.
 """
 
-import friday_ui as ui
 import pytest
+
+import friday_ui as ui
 
 
 @pytest.fixture

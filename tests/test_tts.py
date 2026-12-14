@@ -7,9 +7,10 @@ import threading
 import wave
 from types import SimpleNamespace
 
-import friday_ui as ui
 import pytest
 import tts_speak
+
+import friday_ui as ui
 
 
 @pytest.mark.parametrize("requested,sherpa,model,sapi,expected", [

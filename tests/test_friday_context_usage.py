@@ -8,8 +8,9 @@ token counter".
 
 import json
 
-import friday_ui as ui
 import pytest
+
+import friday_ui as ui
 
 
 @pytest.fixture

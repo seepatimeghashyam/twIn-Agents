@@ -448,11 +448,23 @@ This is a full-access personal agent, not a sandbox, but the sharp edges are gua
   File signatures are checked, not just extensions, and unreferenced
   attachments older than 30 days are pruned at startup. A screen capture only
   happens when you press 🖥, use `/screen`, or ask about the screen.
+- **Outbound pages are pinned.** `read_webpage` resolves a name once, connects
+  to the address it checked, and re-checks every redirect hop (five at most).
+  A DNS answer that changes between the check and the connection cannot point
+  the agent at your router or a metadata service, and only `http`/`https` are
+  fetched.
+- **Edits are transactional.** The new bytes go to a temp file beside the
+  target and replace it in one step, Python and JSON results are compiled before
+  anything is written, and a file that changed while the confirmation prompt was
+  open is refused instead of overwritten. `edit_many` is all-or-nothing and
+  `/undo` restores a whole transaction.
 - **No surprise commits.** Auto-commit is off by default and refuses files that
   were already dirty before the turn.
 - **No line-ending or encoding damage.** Edits write back the file's original
   LF/CRLF and UTF-8/CP1252 encoding; binary files are rejected instead of being
   decoded into garbage.
+- **Bounded logs.** `jarvis_log.txt` rotates at 2 MB and keeps three old copies,
+  so a long-running session cannot fill the disk.
 - **Interruptible.** Ctrl+C mid-turn rolls the conversation back to a valid
   history; `/debug on` shows the real traceback.
 - **Elevated shell warning.** Starting JARVIS as Administrator prints a warning,
@@ -478,7 +490,10 @@ payloads, attachment pruning, the repeated/plan-only reply guards, the UI
 chat layer, token streaming, idle unload, the Markdown renderer and its
 escaping, TTS
 engine selection, local speech-to-text payloads and device failover, chunked
-speech playback, the context-size benchmark helpers, and lazy client startup.
+speech playback, the context-size benchmark helpers, lazy client startup,
+permission checks and the confirmation dialog, cross-turn provenance, SSRF
+pinning and redirect re-validation, transactional writes and rollback, document
+index pruning, and log rotation / second-launch reporting.
 CI is configured to run it on Windows and Linux (see `.github/workflows/ci.yml`).
 
 ---
@@ -494,9 +509,15 @@ Don't edit your name into the code. Create `config.json` (it is gitignored):
 Or set `ASSISTANT_USER` / `ASSISTANT_USER_NOTE` environment variables.
 
 Runtime files created on first run: `memory.md` (readable memory mirror),
-`jarvis_log.txt` (activity log), `.jarvis/` (lessons, `memory.json`, `chats/`,
-`study/`), `.jarvis_backups/` (edit snapshots). They live in `friday/` for the
-companion and in `jarvis/` for the coding agent. None of these are committed.
+`jarvis_log.txt` (activity log, rotated at 2 MB), `.jarvis/` (lessons,
+`memory.json`, `chats/`, `study/`, `docs.db`, `audit.jsonl`), `.jarvis_backups/`
+(edit snapshots). They live in `friday/` for the companion and in `jarvis/` for
+the coding agent. None of these are committed.
+
+If port 8765 is already taken, the second copy says so and exits instead of
+failing with a traceback; start-up also prints one line when Ollama is not
+running, when the configured model is not installed, or when the document index
+needs a rebuild.
 
 ---
 
@@ -527,6 +548,7 @@ friday/stt.py               local speech-to-text (faster-whisper)
 friday/docs.py              FTS5 document index
 friday/persona.md           FRIDAY's editable character
 friday/start_friday_ui.bat  Windows one-click launcher
+guard.py                    shared permission check + audit log
 tests/                      shared test suite
 requirements.txt
 ```

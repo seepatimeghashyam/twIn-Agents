@@ -150,7 +150,28 @@ def ollama_errors():
 
 
 # ---------------------------------------------------------------- helpers
+def _rotate_log(path, limit=2_000_000, keep=3):
+    """Keep the log small: base -> .1 -> .2 -> .3, oldest dropped."""
+    try:
+        if not path.exists() or path.stat().st_size < limit:
+            return
+    except OSError:
+        return
+    for i in range(keep - 1, 0, -1):
+        old = path.with_name(f"{path.name}.{i}")
+        try:
+            if old.exists():
+                old.replace(path.with_name(f"{path.name}.{i + 1}"))
+        except OSError:
+            pass
+    try:
+        path.replace(path.with_name(f"{path.name}.1"))
+    except OSError:
+        pass
+
+
 def log(line):
+    _rotate_log(LOG_FILE)
     with LOG_FILE.open("a", encoding="utf-8") as f:
         f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {line}\n")
 

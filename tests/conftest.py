@@ -30,6 +30,7 @@ def friday(tmp_path, monkeypatch):
     monkeypatch.setattr(F, "BACKUP_DIR", tmp_path / ".jarvis_backups")
     monkeypatch.setattr(F, "LOG_FILE", tmp_path / "jarvis_log.txt")
     F._MEM_CACHE["items"] = None
+    F._DOCS_STATS.update(at=0.0, value={})
     # File/web topic caches are process-wide; a test must not inherit a folder
     # or a search topic from whichever test ran before it.
     F._LAST_DIR.update(path="", at=0.0)

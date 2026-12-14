@@ -2361,6 +2361,29 @@ def docs_stats():
         return f"Document index unavailable: {e}"
 
 
+_DOCS_STATS = {"at": 0.0, "value": {}}
+
+
+def docs_stats_dict(max_age=5.0):
+    """Header numbers for the UI, cached so state polling stays cheap."""
+    if docs is None:
+        return {}
+    now = time.time()
+    if _DOCS_STATS["at"] and (now - _DOCS_STATS["at"]) < max_age:
+        return dict(_DOCS_STATS["value"])
+    value = {}
+    try:
+        conn = _docs_connect()
+        try:
+            value = docs.stats(conn)
+        finally:
+            conn.close()
+    except Exception:
+        value = {}
+    _DOCS_STATS.update(at=now, value=value)
+    return dict(value)
+
+
 def _chunk_pages(name, pages, source=""):
     chunks = []
     for page, text in pages:

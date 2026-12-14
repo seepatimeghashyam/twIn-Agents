@@ -739,6 +739,7 @@ def state_payload():
         "can_see": F.can_see_images(),
         "chat": {"id": chat["id"], "title": chat.get("title") or "New chat"},
         "study": F.state.get("study"),
+        "docs": F.docs_stats_dict(),
         "usage": context_usage(),
     })
 

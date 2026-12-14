@@ -474,21 +474,29 @@ def test_read_webpage_blocks_before_network(monkeypatch):
     def explode(*_args, **_kwargs):
         raise AssertionError("blocked URL must not open a connection")
 
-    monkeypatch.setattr(F, "build_opener", explode)
+    monkeypatch.setattr(F, "_connect_to", explode)
 
     out = F.read_webpage("http://127.0.0.1:8765/")
 
     assert out.startswith("Blocked:")
 
 
-def test_redirect_to_localhost_is_blocked():
+def test_redirect_to_localhost_is_blocked(monkeypatch):
     import FRIDAY as F
 
-    handler = F._SafeRedirectHandler()
-    req = F.Request("https://example.com/")
+    def resolve(url):
+        if "127.0.0.1" in url:
+            return False, "that address is not public", []
+        return True, "", ["93.184.216.34"]
 
-    with pytest.raises(ValueError, match="blocked redirect"):
-        handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1/")
+    monkeypatch.setattr(F, "_resolve_public", resolve)
+    monkeypatch.setattr(F, "_connect_to", lambda *a: _FakeConn(
+        302, {"Location": "http://127.0.0.1/admin"}))
+
+    out = F.read_webpage("https://example.com/")
+
+    assert out.startswith("Blocked:")
+    assert "not public" in out
 
 
 def test_context_message_injects_the_auto_search(friday, monkeypatch):
@@ -542,3 +550,141 @@ def test_decode_page_honours_meta_charset():
     body = '<meta charset="cp1252"><p>café</p>'.encode("cp1252")
 
     assert "café" in F._decode_page(body)
+
+
+class _FakeResp:
+    def __init__(self, status=200, body=b"ok", headers=None):
+        self.status = status
+        self._body = body
+        self._headers = dict(headers or {})
+
+    def getheader(self, name, default=None):
+        for key, value in self._headers.items():
+            if key.lower() == str(name).lower():
+                return value
+        return default
+
+    def getheaders(self):
+        return list(self._headers.items())
+
+    def read(self, n=-1):
+        return self._body if n is None or n < 0 else self._body[:n]
+
+
+class _FakeConn:
+    def __init__(self, status=200, headers=None, body=b"ok"):
+        self.status = status
+        self.headers = dict(headers or {})
+        self.body = body
+        self.sent = None
+        self.closed = False
+
+    def request(self, method, target, headers=None):
+        self.sent = {"method": method, "target": target, "headers": dict(headers or {})}
+
+    def getresponse(self):
+        return _FakeResp(self.status, self.body, self.headers)
+
+    def close(self):
+        self.closed = True
+
+
+def _public_resolve(url):
+    if "127.0.0.1" in url or "169.254" in url:
+        return False, "that address is not public", []
+    return True, "", ["93.184.216.34"]
+
+
+def test_the_connection_uses_the_validated_address_not_a_second_lookup(monkeypatch):
+    import socket
+
+    import FRIDAY as F
+
+    answers = [
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 80))],
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))],
+    ]
+    lookups = []
+
+    def fake_getaddrinfo(host, port, **kwargs):
+        lookups.append(host)
+        return answers[min(len(lookups) - 1, 1)]
+
+    monkeypatch.setattr(F.socket, "getaddrinfo", fake_getaddrinfo)
+    pinned = []
+    conn = _FakeConn()
+
+    def fake_connect(parsed, ips, timeout):
+        pinned.append(list(ips))
+        return conn
+
+    monkeypatch.setattr(F, "_connect_to", fake_connect)
+
+    F._open_url(F.Request("http://rebind.example/"))
+
+    assert lookups == ["rebind.example"]
+    assert pinned == [["8.8.8.8"]]
+
+
+def test_the_host_header_keeps_the_name_not_the_address(monkeypatch):
+    import FRIDAY as F
+
+    monkeypatch.setattr(F, "_resolve_public", _public_resolve)
+    conn = _FakeConn()
+    monkeypatch.setattr(F, "_connect_to", lambda *a: conn)
+
+    F._open_url(F.Request("https://example.com/a?b=1"))
+
+    assert conn.sent["headers"]["Host"] == "example.com"
+    assert conn.sent["target"] == "/a?b=1"
+
+
+def test_file_and_ftp_urls_are_blocked():
+    import FRIDAY as F
+
+    for url in ("file:///etc/passwd", "ftp://example.com/x"):
+        ok, why, ips = F._resolve_public(url)
+        assert ok is False
+        assert "http/https" in why
+        assert ips == []
+
+
+def test_an_oversized_page_is_refused_before_download(monkeypatch):
+    import FRIDAY as F
+
+    monkeypatch.setattr(F, "_resolve_public", _public_resolve)
+    monkeypatch.setattr(F, "_connect_to", lambda *a: _FakeConn(
+        headers={"Content-Length": "5000000"}))
+
+    out = F.read_webpage("https://example.com/big")
+
+    assert out.startswith("Blocked:")
+    assert "900 KB" in out
+
+
+def test_a_dead_connection_reports_plainly(monkeypatch):
+    import FRIDAY as F
+
+    monkeypatch.setattr(F, "_resolve_public", _public_resolve)
+
+    def explode(*_a):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(F, "_connect_to", explode)
+
+    out = F.read_webpage("https://example.com/")
+
+    assert out == "Could not read webpage: the connection failed or timed out."
+
+
+def test_a_redirect_loop_stops(monkeypatch):
+    import FRIDAY as F
+
+    monkeypatch.setattr(F, "_resolve_public", _public_resolve)
+    monkeypatch.setattr(F, "_connect_to", lambda *a: _FakeConn(
+        302, {"Location": "https://example.com/again"}))
+
+    out = F.read_webpage("https://example.com/")
+
+    assert out.startswith("Blocked:")
+    assert "too many redirects" in out

@@ -29,6 +29,7 @@ import ast
 import base64
 import difflib
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -37,6 +38,7 @@ import re
 import shlex
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -48,8 +50,8 @@ from datetime import datetime
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlencode, urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
+from urllib.request import Request, urlopen
 
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
@@ -803,71 +805,146 @@ def _ip_is_public(ip):
 
 
 def _url_is_public(url):
-    """Return (ok, reason). Resolve every address, not just the host string."""
+    """True only when every address the host resolves to is public."""
+    ok, why, _ips = _resolve_public(url)
+    return ok, why
+
+
+def _resolve_public(url):
+    """Resolve once and return (ok, reason, addresses) for the pinning connection."""
     try:
         parsed = urlparse(str(url or ""))
         if parsed.scheme not in ("http", "https"):
-            return False, "only http/https URLs are allowed"
+            return False, "only http/https URLs are allowed", []
         host = (parsed.hostname or "").strip().rstrip(".").lower()
         if not host:
-            return False, "missing host"
+            return False, "missing host", []
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
         if _local_web_allowed():
-            return True, ""
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            ips = [i[4][0].split("%", 1)[0] for i in infos]
+            return (True, "", ips) if ips else (False, "host did not resolve", [])
         if (host == "localhost" or host.endswith(".localhost")
                 or host.endswith(".local") or host.endswith(".internal")):
-            return False, "local hostname"
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            return False, "local hostname", []
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         if not infos:
-            return False, "host did not resolve"
+            return False, "host did not resolve", []
+        ips = []
         for info in infos:
             address = info[4][0].split("%", 1)[0]
             try:
                 ip = ipaddress.ip_address(address)
             except ValueError:
-                return False, f"invalid address {address}"
+                return False, "invalid resolved address", []
             if not _ip_is_public(ip):
-                return False, f"non-public address {ip}"
-        return True, ""
-    except (OSError, ValueError) as e:
-        return False, f"could not validate host: {e}"
+                # Say what happened, not which internal address answered.
+                return False, "that address is not public", []
+            ips.append(str(ip))
+        return True, "", ips
+    except (OSError, ValueError):
+        return False, "could not resolve that host", []
 
 
-class _SafeRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        ok, why = _url_is_public(newurl)
-        if not ok:
-            raise ValueError(f"blocked redirect to non-public URL ({why})")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+MAX_PAGE_BYTES = 900_000
+MAX_REDIRECTS = 5
+
+
+def _connect_to(parsed, ips, timeout):
+    """Open a socket to the address we validated, not to a fresh DNS answer."""
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ip = str(ips[0])
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            host, port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    # HTTPConnection.connect() goes through this attribute, so the DNS answer
+    # used below is the pinned one: a second lookup cannot send us elsewhere.
+    conn._create_connection = lambda address, t=None, s=None: socket.create_connection(
+        (ip, port), t or timeout)
+    return conn
+
+
+class _PinnedResponse:
+    """The small part of an HTTP response read_webpage uses."""
+
+    def __init__(self, url, status, headers, data):
+        self._url = url
+        self.status = status
+        self.headers = headers
+        self._data = data
+
+    def read(self, n=-1):
+        return self._data if n is None or n < 0 else self._data[:n]
+
+    def geturl(self):
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
 
 
 def _open_url(req, timeout=20):
-    opener = build_opener(_SafeRedirectHandler())
-    return opener.open(req, timeout=timeout)
+    """Fetch a URL with every hop validated and pinned, following redirects by hand."""
+    url = req.full_url
+    headers = dict(getattr(req, "headers", {}) or {})
+    headers.setdefault("User-Agent", _BROWSER_HEADERS.get("User-Agent", "Mozilla/5.0"))
+    for _hop in range(MAX_REDIRECTS + 1):
+        parsed = urlparse(url)
+        ok, why, ips = _resolve_public(url)
+        if not ok:
+            raise ValueError(why)
+        target = parsed.path or "/"
+        if parsed.query:
+            target += "?" + parsed.query
+        send = dict(headers)
+        send["Host"] = parsed.netloc
+        conn = _connect_to(parsed, ips, timeout)
+        try:
+            conn.request("GET", target, headers=send)
+            resp = conn.getresponse()
+            length = resp.getheader("Content-Length")
+            if length and length.isdigit() and int(length) > MAX_PAGE_BYTES:
+                raise ValueError("that page is larger than the 900 KB limit")
+            status = resp.status
+            location = resp.getheader("Location")
+            data = resp.read(MAX_PAGE_BYTES)
+            resp_headers = dict(resp.getheaders())
+        finally:
+            conn.close()
+        if status in (301, 302, 303, 307, 308) and location:
+            url = urljoin(url, location)
+            continue
+        return _PinnedResponse(url, status, resp_headers, data)
+    raise ValueError("too many redirects")
 
 
 def read_webpage(url):
-    ok, why = _url_is_public(url)
-    if not ok:
-        return f"Blocked: {why}."
     try:
         req = Request(url, headers=_BROWSER_HEADERS)
         with _open_url(req, timeout=20) as resp:
-            final_ok, final_why = _url_is_public(resp.geturl())
-            if not final_ok:
-                return f"Blocked: redirect target is not public ({final_why})."
             ctype = resp.headers.get("Content-Type", "") or ""
-            data = resp.read(900_000)
-        page = _decode_page(data, ctype)
-        if ctype and not any(t in ctype.lower() for t in ("html", "xml")):
-            return " ".join(page.split())[:14_000] or "No readable text."
-        wants_main = "<main" in page.lower() or "<article" in page.lower()
-        text = _page_text(page, wants_main)
-        if wants_main and len(text) < 400:
-            text = _page_text(page, False)
-        return text[:14_000] or "No readable text."
-    except Exception as e:
-        return f"Could not read webpage: {e}"
+            data = resp.read(MAX_PAGE_BYTES)
+    except ValueError as e:
+        return f"Blocked: {e}."
+    except ssl.SSLError:
+        return ("Could not read webpage: that site's TLS certificate did not "
+                "validate on this PC.")
+    except Exception:
+        return "Could not read webpage: the connection failed or timed out."
+    page = _decode_page(data, ctype)
+    if ctype and not any(t in ctype.lower() for t in ("html", "xml")):
+        return " ".join(page.split())[:14_000] or "No readable text."
+    wants_main = "<main" in page.lower() or "<article" in page.lower()
+    text = _page_text(page, wants_main)
+    if wants_main and len(text) < 400:
+        text = _page_text(page, False)
+    return text[:14_000] or "No readable text."
 
 
 def _tool(name, desc, props, required):
